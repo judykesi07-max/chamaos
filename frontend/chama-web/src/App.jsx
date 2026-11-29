@@ -1,19 +1,22 @@
-import { useEffect, useState } from 'react'
+import { Component, useEffect, useState } from 'react'
 import { supabase } from './supabaseClient'
 
 // =====================================================================
 //  WHO CAN DO WHAT
-//  Chairperson : sees everything, approves loan requests, approves PIN resets,
-//                sets monthly amount, changes roles. CANNOT confirm M-Pesa payments.
-//  Treasurer   : confirms payments + loan repayments, records payments, approves PIN resets.
-//                Cannot approve their own loan (the Chairperson does).
-//  Secretary   : adds / edits members, changes the meeting, approves PIN resets.
-//                Cannot confirm payments or approve loans.
-//  Member      : submits payments, requests loans, sees only their own records.
-//  (If a chama has no Secretary yet, the Chairperson can manage members and the meeting.)
+//  Payments are confirmed in a circle, and nobody confirms their own:
+//    Chairperson's payment -> Treasurer confirms
+//    Treasurer's payment   -> Secretary confirms
+//    Secretary's payment   -> Chairperson confirms
+//    Member's payment      -> Treasurer confirms (after the member says Yes if the Treasurer recorded it)
+//  Loan repayments follow the same circle.
+//  Loans: the Chairperson approves; the Treasurer approves the Chairperson's loan; nobody approves their own.
+//  Secretary / Chairperson / Organizer: add + edit members, change the meeting.
+//  Chairperson / Organizer: monthly amount, group details. Only the Chairperson changes roles.
+//  Organizer: started the chama while waiting for the real Chair (acts as Treasurer). Chair claims it later.
+//  Deleting payments, loans, repayments or the chama: Chairperson only, after the chama is marked 'broken'.
 // =====================================================================
 
-const DEFAULT_PIN = '1234'
+const DEFAULT_PIN = '111111'
 
 const styles = {
   page: { padding: 20, fontFamily: 'sans-serif', maxWidth: 680, margin: '0 auto' },
@@ -34,9 +37,10 @@ const ROLES = [
   { value: 'chairperson', label: 'Chairperson' },
   { value: 'treasurer', label: 'Treasurer' },
   { value: 'secretary', label: 'Secretary' },
+  { value: 'organizer', label: 'Organizer' }, // started the chama before the real Chair joined
   { value: 'member', label: 'Member' },
 ]
-const OFFICIAL = ['chairperson', 'treasurer', 'secretary']
+const OFFICIAL = ['chairperson', 'treasurer', 'secretary', 'organizer']
 const roleOf = (m) => (m?.role === 'chairlady' ? 'chairperson' : m?.role || 'member') // 'chairlady' = old name
 const roleLabel = (r) => ROLES.find((x) => x.value === r)?.label || 'Member'
 
@@ -82,21 +86,36 @@ const cleanPhone = (p) => {
   return d.startsWith('254') ? '0' + d.slice(3) : d
 }
 
-// PINs are never stored as plain text: only a hash that is tied to the phone number.
-async function hashPin(pin, phone) {
-  const bytes = new TextEncoder().encode(`chama-v1|${phone}|${pin}`)
-  const buf = await crypto.subtle.digest('SHA-256', bytes)
-  return 'sha256:' + Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('')
-}
-
+// remembers which chama (member row) this tab is using, for people who are in more than one chama
 const sess = {
   get: () => { try { return sessionStorage.getItem('chama_member_id') } catch { return null } },
   set: (v) => { try { sessionStorage.setItem('chama_member_id', v) } catch {} },
   clear: () => { try { sessionStorage.removeItem('chama_member_id') } catch {} },
 }
 
-// payment / repayment status (old rows with no status count as confirmed)
-const pstatus = (p) => (p.status === 'pending' ? 'pending' : p.status === 'rejected' ? 'rejected' : 'confirmed')
+// payment / repayment status: pending_member = Treasurer recorded it, the member must say Yes/No;
+// pending_treasurer / pending_secretary / pending_chairperson = waiting for that official;
+// old rows with no status count as confirmed
+const pstatus = (p) => {
+  if (p.status === 'pending') return 'pending_treasurer' // old rows
+  if (['pending_member', 'pending_treasurer', 'pending_secretary', 'pending_chairperson', 'rejected', 'confirmed', 'deleted'].includes(p.status)) return p.status
+  return 'confirmed'
+}
+// Who must confirm this payer? Circle: Chair -> Treasurer, Treasurer -> Secretary, Secretary -> Chair, Member -> Treasurer
+const confirmerRoleFor = (payer) => {
+  const r = roleOf(payer)
+  if (r === 'chairperson') return 'treasurer'
+  if (r === 'treasurer') return 'secretary'
+  if (r === 'secretary') return 'chairperson'
+  return 'treasurer'
+}
+const confirmerLabelFor = (p) => {
+  const s = pstatus(p)
+  if (s === 'pending_treasurer') return 'Treasurer'
+  if (s === 'pending_secretary') return 'Secretary'
+  if (s === 'pending_chairperson') return 'Chairperson'
+  return ''
+}
 
 // ---------- loan maths ----------
 const parseISO = (s) => { const [y, m, d] = String(s).slice(0, 10).split('-').map(Number); return { y, m: m - 1, d } }
@@ -134,7 +153,7 @@ function loanInfo(loan, reps) {
 function Shell({ title, children }) {
   return (
     <div style={{ ...styles.page, maxWidth: 420 }}>
-      <h1 style={{ textAlign: 'center' }}>My Chama App 💰</h1>
+      <h1 style={{ textAlign: 'center' }}>ChamaHarvest 💰</h1>
       <div style={{ border: '1px solid #e3efec', borderRadius: 14, padding: 20, background: 'white' }}>
         <h2 style={{ marginTop: 0 }}>{title}</h2>
         {children}
@@ -144,28 +163,44 @@ function Shell({ title, children }) {
 }
 const full = { ...styles.input, width: '100%', boxSizing: 'border-box', marginBottom: 10, flex: 'none' }
 
-function LoginScreen({ onLoggedIn, goForgot, goNew }) {
+// one place decides the fake email Supabase Auth uses for a phone number (must match DOMAIN in the Edge Function)
+const AUTH_DOMAIN = 'chama.local'
+const authEmail = (phone) => `${phone}@${AUTH_DOMAIN}`
+
+// talks to the chama-admin Edge Function (create chama, join, add member, PIN reset, claim chair, delete chama)
+async function callAdmin(action, payload) {
+  const { data, error } = await supabase.functions.invoke('chama-admin', { body: { action, ...payload } })
+  if (error) throw new Error(error.message)
+  if (data?.error) throw new Error(data.error)
+  return data
+}
+async function signInWith(ph, pin) {
+  const { error } = await supabase.auth.signInWithPassword({ email: authEmail(ph), password: pin })
+  if (error) throw new Error('Account created, but login failed: ' + error.message)
+}
+
+function LoginScreen({ onLoggedIn, goForgot, goCreate, goJoin, goOrganizer }) {
   const [phone, setPhone] = useState('')
   const [pin, setPin] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const [choices, setChoices] = useState(null) // when the same phone + PIN exists in 2+ chamas
+  const [choices, setChoices] = useState(null) // when the same phone is in 2+ chamas
 
   async function submit(e) {
     e.preventDefault()
     setError('')
     const ph = cleanPhone(phone)
     if (!ph) return setError('Enter your phone number, e.g. 0712345678.')
-    if (!/^\d{4}$/.test(pin)) return setError('PIN is 4 numbers.')
+    if (!/^\d{6}$/.test(pin)) return setError('PIN is 6 numbers.')
     setBusy(true)
     try {
-      const { data, error } = await supabase.from('members').select('*').eq('phone', ph)
-      if (error) throw error
-      const hash = await hashPin(pin, ph)
-      const matches = (data || []).filter((m) => m.pin_code === hash && (!m.status || m.status === 'active'))
-      if (matches.length === 0) return setError('Wrong phone number or PIN. Use "Forgot PIN?" if you forgot it.')
+      const { data: auth, error: aerr } = await supabase.auth.signInWithPassword({ email: authEmail(ph), password: pin })
+      if (aerr) return setError('Wrong phone number or PIN. Use "Forgot PIN?" if you forgot it.')
+      const { data, error } = await supabase.from('members').select('*').eq('auth_user_id', auth.user.id)
+      if (error) { await supabase.auth.signOut(); return setError('Could not load your account: ' + error.message) }
+      const matches = (data || []).filter((m) => !m.status || m.status === 'active')
+      if (matches.length === 0) { await supabase.auth.signOut(); return setError('No active membership found for this number.') }
       if (matches.length === 1) return onLoggedIn(matches[0])
-      // same phone + same PIN in 2 or more chamas: let the person choose which one to open
       const { data: cs } = await supabase.from('chamas').select('id,name').in('id', matches.map((m) => m.chama_id))
       setChoices(matches.map((m) => ({ member: m, name: cs?.find((c) => c.id === m.chama_id)?.name || 'Chama', role: roleLabel(roleOf(m)) })))
     } catch (err) {
@@ -189,17 +224,26 @@ function LoginScreen({ onLoggedIn, goForgot, goNew }) {
     <Shell title="Log in">
       <form onSubmit={submit}>
         <input placeholder="Phone e.g. 0712345678" inputMode="tel" value={phone} onChange={(e) => setPhone(e.target.value)} style={full} />
-        <input placeholder="PIN (4 numbers)" type="password" inputMode="numeric" maxLength={4} autoComplete="off"
-          value={pin} onChange={(e) => setPin(e.target.value.replace(/\D/g, ''))} style={full} />
+        <input placeholder="PIN (6 numbers)" type="password" inputMode="numeric" maxLength={6} autoComplete="off"
+          value={pin} onChange={(e) => setPin(e.target.value.replace(/\D/g, '').slice(0, 6))} style={full} />
         <button type="submit" disabled={busy} style={{ ...styles.button, width: '100%' }}>{busy ? 'Logging in...' : 'Log in'}</button>
       </form>
       {error && <p style={{ color: 'red' }}>{error}</p>}
       <p style={{ textAlign: 'center', marginBottom: 4 }}>
         <button onClick={goForgot} style={{ background: 'none', border: 'none', color: '#2d6cdf', cursor: 'pointer', fontSize: 15 }}>Forgot PIN?</button>
       </p>
-      <p style={{ textAlign: 'center', margin: 0 }}>
-        <button onClick={goNew} style={{ background: 'none', border: 'none', color: '#11998e', cursor: 'pointer', fontSize: 15 }}>Start a new chama</button>
-      </p>
+      <div style={{ borderTop: '1px solid #eee', marginTop: 14, paddingTop: 14 }}>
+        <div style={{ fontWeight: 700, textAlign: 'center', marginBottom: 10 }}>New here? Pick your path</div>
+        <button onClick={goCreate} style={{ ...styles.button, width: '100%', marginBottom: 8 }}>
+          A) Create a chama<div style={{ fontSize: 12, fontWeight: 400 }}>For Chair / Treasurer / Secretary</div>
+        </button>
+        <button onClick={goJoin} style={{ ...styles.button, width: '100%', marginBottom: 8, background: '#2d6cdf' }}>
+          B) Join a chama<div style={{ fontSize: 12, fontWeight: 400 }}>For members. You need the Join Code</div>
+        </button>
+        <button onClick={goOrganizer} style={{ ...styles.button, width: '100%', background: '#8a5a00' }}>
+          C) My chama is not here yet<div style={{ fontSize: 12, fontWeight: 400 }}>Start it anyway and invite your Chair</div>
+        </button>
+      </div>
     </Shell>
   )
 }
@@ -217,15 +261,7 @@ function ForgotScreen({ onBack }) {
     if (!ph) return setError('Enter your phone number, e.g. 0712345678.')
     setBusy(true)
     try {
-      const { data: ms, error } = await supabase.from('members').select('id,chama_id,phone').eq('phone', ph)
-      if (error) throw error
-      for (const m of ms || []) {
-        const { data: open } = await supabase.from('pin_reset_requests').select('id').eq('member_id', m.id).eq('status', 'pending')
-        if (!open || open.length === 0) {
-          const r = await supabase.from('pin_reset_requests').insert({ chama_id: m.chama_id, member_id: m.id, phone: ph, status: 'pending' })
-          if (r.error) throw r.error
-        }
-      }
+      await callAdmin('request_reset', { phone: ph })
       setSent(true) // same message whether or not the number exists
     } catch (err) {
       setError(err.message)
@@ -265,14 +301,14 @@ function ChangePinScreen({ member, onDone }) {
   async function submit(e) {
     e.preventDefault()
     setError('')
-    if (!/^\d{4}$/.test(pin1)) return setError('PIN must be exactly 4 numbers.')
+    if (!/^\d{6}$/.test(pin1)) return setError('PIN must be exactly 6 numbers.')
     if (pin1 === DEFAULT_PIN) return setError(`Please choose a PIN other than ${DEFAULT_PIN}.`)
     if (pin1 !== pin2) return setError('The two PINs do not match.')
     setBusy(true)
     try {
-      const pin_code = await hashPin(pin1, member.phone)
-      // one person = one PIN: save it on every chama row that has this phone number
-      const { data, error } = await supabase.from('members').update({ pin_code, must_change_pin: false }).eq('phone', member.phone).select()
+      const { error: uerr } = await supabase.auth.updateUser({ password: pin1 })
+      if (uerr) throw uerr
+      const { data, error } = await supabase.from('members').update({ must_change_pin: false }).eq('auth_user_id', member.auth_user_id).select()
       if (error) throw error
       const mine = (data || []).find((r) => r.id === member.id)
       if (!mine) throw new Error('Could not save your PIN. Please try again.')
@@ -285,10 +321,10 @@ function ChangePinScreen({ member, onDone }) {
 
   return (
     <Shell title="Choose a new PIN">
-      <p style={{ color: '#666', marginTop: 0 }}>Hi {member.full_name}. For your safety, choose your own 4-number PIN. Only you should know it.</p>
+      <p style={{ color: '#666', marginTop: 0 }}>Hi {member.full_name}. For your safety, choose your own 6-number PIN. Only you should know it.</p>
       <form onSubmit={submit}>
-        <input placeholder="New PIN" type="password" inputMode="numeric" maxLength={4} autoComplete="off" value={pin1} onChange={(e) => setPin1(e.target.value.replace(/\D/g, ''))} style={full} />
-        <input placeholder="Type it again" type="password" inputMode="numeric" maxLength={4} autoComplete="off" value={pin2} onChange={(e) => setPin2(e.target.value.replace(/\D/g, ''))} style={full} />
+        <input placeholder="New 6-digit PIN" type="password" inputMode="numeric" maxLength={6} autoComplete="off" value={pin1} onChange={(e) => setPin1(e.target.value.replace(/\D/g, '').slice(0, 6))} style={full} />
+        <input placeholder="Type it again" type="password" inputMode="numeric" maxLength={6} autoComplete="off" value={pin2} onChange={(e) => setPin2(e.target.value.replace(/\D/g, '').slice(0, 6))} style={full} />
         <button type="submit" disabled={busy} style={{ ...styles.button, width: '100%' }}>{busy ? 'Saving...' : 'Save PIN and continue'}</button>
       </form>
       {error && <p style={{ color: 'red' }}>{error}</p>}
@@ -303,7 +339,7 @@ const PAY_TYPES = [
   { value: 'Paybill', label: 'Paybill Number' },
 ]
 const payTypeLabel = (t) => PAY_TYPES.find((x) => x.value === t)?.label || t || ''
-// returns { number } when valid, or { error }
+// returns { number, name } when valid, or { error }
 function checkPayDetails(type, rawNumber, rawName) {
   const name = String(rawName || '').trim()
   let raw = String(rawNumber || '').trim()
@@ -326,6 +362,140 @@ const notify = (event, id) => {
   try {
     fetch('/api/notify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ event, id }) }).catch(() => {})
   } catch { /* ignore */ }
+}
+
+// ---------- join codes + invites ----------
+const makeJoinCode = (chamaName) => {
+  const word = (String(chamaName).toUpperCase().match(/[A-Z]+/g) || ['CHAMA'])[0].slice(0, 6) || 'CHAMA'
+  return `${word}-${Math.floor(1000 + Math.random() * 9000)}`
+}
+const normCode = (c) => String(c || '').trim().toUpperCase().replace(/\s+/g, '-')
+// links from WhatsApp / SMS: ?join=CODE  (and &chair=CHAIRCODE for the Chair's invite)
+const urlParams = (() => { try { return new URLSearchParams(window.location.search) } catch { return new URLSearchParams() } })()
+const INVITE = { join: normCode(urlParams.get('join')), chair: String(urlParams.get('chair') || '').trim().toUpperCase() }
+
+const useCopy = () => {
+  const [copied, setCopied] = useState(false)
+  const copy = async (text) => {
+    try { await navigator.clipboard.writeText(text) } catch {
+      try { const t = document.createElement('textarea'); t.value = text; document.body.appendChild(t); t.select(); document.execCommand('copy'); document.body.removeChild(t) } catch { /* ignore */ }
+    }
+    setCopied(true); setTimeout(() => setCopied(false), 2000)
+  }
+  return [copied, copy]
+}
+
+function InvitePanel({ chama, canChairInvite }) {
+  const [phone, setPhone] = useState('')
+  const [copied, copy] = useCopy()
+  if (!chama?.join_code) return null
+  const origin = (() => { try { return window.location.origin } catch { return '' } })()
+  const ph = cleanPhone(phone)
+  const text = (link) => `Hi, I'm using ChamaHarvest to track our chama. Click here to join/claim our chama: ${link}\nCode: ${chama.join_code}`
+  const memberLink = `${origin}/?join=${encodeURIComponent(chama.join_code)}`
+  const chairLink = chama.chair_code ? `${memberLink}&chair=${encodeURIComponent(chama.chair_code)}` : memberLink
+  const wa = (link) => `https://wa.me/${ph ? '254' + ph.slice(1) : ''}?text=${encodeURIComponent(text(link))}`
+  const link = { ...styles.button, display: 'inline-block', textDecoration: 'none', textAlign: 'center' }
+  return (
+    <div style={{ ...styles.card, background: '#eef5ff', border: '1px solid #c9dcf7' }}>
+      <div style={{ fontWeight: 700 }}>Invite people</div>
+      <div style={{ marginTop: 6 }}>
+        Join Code: <b style={{ fontSize: 18, letterSpacing: 1 }}>{chama.join_code}</b>{' '}
+        <button onClick={() => copy(chama.join_code)} style={{ ...styles.small, background: '#2d6cdf' }}>{copied ? 'Copied!' : 'Copy'}</button>
+      </div>
+      <input placeholder="Their phone (optional) e.g. 0712345678" inputMode="tel" value={phone} onChange={(e) => setPhone(e.target.value)} style={{ ...styles.input, width: '100%', boxSizing: 'border-box', margin: '10px 0' }} />
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        {canChairInvite && <a href={wa(chairLink)} target="_blank" rel="noreferrer" style={link}>Invite Chair on WhatsApp</a>}
+        <a href={wa(memberLink)} target="_blank" rel="noreferrer" style={{ ...link, background: '#25a244' }}>Invite Treasurer / Secretary / members on WhatsApp</a>
+        {canChairInvite && <a href={`sms:${ph || ''}?&body=${encodeURIComponent(text(chairLink))}`} style={{ ...link, background: '#666' }}>Send SMS to Chair</a>}
+      </div>
+      <p style={{ fontSize: 12, color: '#666', marginBottom: 0 }}>
+        WhatsApp and SMS open on your phone with the message ready. Tap Send. The Chair link also carries the secret Chair code, so only share it with the real Chair.{' '}
+        <button onClick={() => copy(text(canChairInvite ? chairLink : memberLink))} style={{ background: 'none', border: 'none', color: '#2d6cdf', cursor: 'pointer', padding: 0 }}>Copy the message</button>
+      </p>
+    </div>
+  )
+}
+
+// shown to people who are not the Organizer while no Chair has confirmed the chama
+function ClaimChair({ chama, me, onClaimed, setErr }) {
+  const [code, setCode] = useState(INVITE.chair || '')
+  const [open, setOpen] = useState(!!INVITE.chair)
+  const [busy, setBusy] = useState(false)
+  async function claim() {
+    setErr(''); setBusy(true)
+    try {
+      await callAdmin('claim_chair', { chamaId: chama.id, code })
+      await onClaimed()
+    } catch (e) { setErr(e.message || String(e)) }
+    setBusy(false)
+  }
+  if (!open) return <button onClick={() => setOpen(true)} style={{ ...styles.button, background: '#8a5a00', marginBottom: 12 }}>I am the Chair - Claim This Chama</button>
+  return (
+    <div style={{ ...styles.card, background: '#fff8e1', border: '1px solid #e0a800' }}>
+      <b>Claim this chama as Chair</b>
+      <p style={{ margin: '6px 0 10px', color: '#555' }}>Enter the Chair code you were sent. All members, payments and loans stay exactly as they are.</p>
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <input placeholder="Chair code e.g. CH-482913" value={code} onChange={(e) => setCode(e.target.value)} style={styles.input} />
+        <button onClick={claim} disabled={busy} style={styles.button}>{busy ? 'Checking...' : 'Claim this chama'}</button>
+      </div>
+    </div>
+  )
+}
+
+function ChangeMyPin({ phone, onClose }) {
+  const [oldPin, setOldPin] = useState('')
+  const [pin1, setPin1] = useState('')
+  const [pin2, setPin2] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [done, setDone] = useState(false)
+
+  async function submit(e) {
+    e.preventDefault()
+    setError('')
+    if (!/^\d{6}$/.test(oldPin)) return setError('Enter your current 6-number PIN.')
+    if (!/^\d{6}$/.test(pin1)) return setError('The new PIN must be exactly 6 numbers.')
+    if (pin1 === DEFAULT_PIN || pin1 === oldPin) return setError('Choose a different PIN.')
+    if (pin1 !== pin2) return setError('The two new PINs do not match.')
+    setBusy(true)
+    try {
+      // confirm the current PIN first, so someone on an unlocked phone cannot change it
+      const { error: serr } = await supabase.auth.signInWithPassword({ email: authEmail(phone), password: oldPin })
+      if (serr) throw new Error('Your current PIN is not right.')
+      const { error: uerr } = await supabase.auth.updateUser({ password: pin1 })
+      if (uerr) throw uerr
+      setDone(true)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const digits = (setter) => (e) => setter(e.target.value.replace(/\D/g, '').slice(0, 6))
+  return (
+    <div style={{ ...styles.card, background: '#fff', border: '1px solid #c9dcf7', marginTop: 14 }}>
+      <b>Change my PIN</b>
+      {done ? (
+        <>
+          <p style={{ color: '#0f7a5a' }}>Your PIN has been changed. Use the new one next time you log in.</p>
+          <button onClick={onClose} style={styles.button}>Close</button>
+        </>
+      ) : (
+        <form onSubmit={submit} style={{ marginTop: 10 }}>
+          <input placeholder="Current PIN" type="password" inputMode="numeric" maxLength={6} autoComplete="off" value={oldPin} onChange={digits(setOldPin)} style={full} />
+          <input placeholder="New PIN (6 numbers)" type="password" inputMode="numeric" maxLength={6} autoComplete="off" value={pin1} onChange={digits(setPin1)} style={full} />
+          <input placeholder="Type the new PIN again" type="password" inputMode="numeric" maxLength={6} autoComplete="off" value={pin2} onChange={digits(setPin2)} style={full} />
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button type="submit" disabled={busy} style={styles.button}>{busy ? 'Saving...' : 'Save new PIN'}</button>
+            <button type="button" onClick={onClose} style={styles.grey}>Cancel</button>
+          </div>
+          {error && <p style={{ color: 'red' }}>{error}</p>}
+        </form>
+      )}
+    </div>
+  )
 }
 
 function PayBox({ chama, onFix }) {
@@ -361,7 +531,8 @@ function PayBox({ chama, onFix }) {
   )
 }
 
-function NewChamaScreen({ onBack, onCreated }) {
+function NewChamaScreen({ mode, onBack, onCreated }) {
+  const organizer = mode === 'organizer'
   const [chamaName, setChamaName] = useState('')
   const [payType, setPayType] = useState('Pochi')
   const [payNumber, setPayNumber] = useState('')
@@ -384,29 +555,28 @@ function NewChamaScreen({ onBack, onCreated }) {
     if (!Number.isInteger(amt) || amt <= 0) return setError('Enter the monthly amount as a whole number, e.g. 500.')
     if (!name.trim()) return setError('Enter your name.')
     if (!ph) return setError('Enter your phone number, e.g. 0712345678.')
-    if (!/^\d{4}$/.test(pin) || pin === DEFAULT_PIN) return setError(`Choose a 4-number PIN (not ${DEFAULT_PIN}).`)
+    if (!/^\d{6}$/.test(pin) || pin === DEFAULT_PIN) return setError(`Choose a 6-number PIN (not ${DEFAULT_PIN}).`)
     setBusy(true)
-    let chamaId = null
     try {
-      const c = await supabase.from('chamas').insert({ name: chamaName.trim(), monthly_amount: amt, payment_type: payType, payment_number: pay.number, payment_name: pay.name }).select().single()
-      if (c.error) throw c.error
-      chamaId = c.data.id
-      const pin_code = await hashPin(pin, ph)
-      const m = await supabase.from('members')
-        .insert({ chama_id: chamaId, full_name: name.trim(), phone: ph, pin_code, role: 'chairperson', status: 'active', must_change_pin: false })
-        .select().single()
-      if (m.error) throw m.error
-      onCreated(m.data)
+      const { member } = await callAdmin('create_chama', {
+        mode, chamaName: chamaName.trim(), payType, payNumber: pay.number, payName: pay.name,
+        amount: amt, name: name.trim(), phone: ph, pin,
+      })
+      await signInWith(ph, pin)
+      onCreated(member)
     } catch (err) {
-      if (chamaId) await supabase.from('chamas').delete().eq('id', chamaId) // do not leave an empty chama behind
       setError(err.message)
       setBusy(false)
     }
   }
 
   return (
-    <Shell title="Start a new chama">
-      <p style={{ color: '#666', marginTop: 0 }}>You will be the Chairperson. You can add the other members and officials afterwards.</p>
+    <Shell title={organizer ? 'Start my chama anyway' : 'Create a chama'}>
+      <p style={{ color: '#666', marginTop: 0 }}>
+        {organizer
+          ? 'Your chama is not on ChamaHarvest yet, so start it. You become the Organizer: you can add members and record contributions. The chama will show "Waiting for Chair to Confirm" until your real Chair claims it. Nothing is lost when they do.'
+          : 'You will be the Chair of this chama. You get a Join Code to share with your members.'}
+      </p>
       <form onSubmit={submit}>
         <input placeholder="Chama name" value={chamaName} onChange={(e) => setChamaName(e.target.value)} style={full} />
         <div style={{ background: '#e6f7ee', border: '1px solid #1f9d57', borderRadius: 10, padding: 12, marginBottom: 10 }}>
@@ -420,11 +590,64 @@ function NewChamaScreen({ onBack, onCreated }) {
         <input type="number" min="1" placeholder="Monthly amount e.g. 500" value={amount} onChange={(e) => setAmount(e.target.value)} style={full} />
         <input placeholder="Your name" value={name} onChange={(e) => setName(e.target.value)} style={full} />
         <input placeholder="Your phone e.g. 0712345678" inputMode="tel" value={phone} onChange={(e) => setPhone(e.target.value)} style={full} />
-        <input placeholder="Your PIN (4 numbers)" type="password" inputMode="numeric" maxLength={4} autoComplete="off" value={pin} onChange={(e) => setPin(e.target.value.replace(/\D/g, ''))} style={full} />
-        <button type="submit" disabled={busy} style={{ ...styles.button, width: '100%' }}>{busy ? 'Creating...' : 'Create chama'}</button>
+        <input placeholder="Your PIN (6 numbers)" type="password" inputMode="numeric" maxLength={6} autoComplete="off" value={pin} onChange={(e) => setPin(e.target.value.replace(/\D/g, '').slice(0, 6))} style={full} />
+        <button type="submit" disabled={busy} style={{ ...styles.button, width: '100%' }}>{busy ? 'Creating...' : organizer ? 'Start My Chama Anyway' : 'Create chama'}</button>
       </form>
       {error && <p style={{ color: 'red' }}>{error}</p>}
       <p style={{ textAlign: 'center', marginBottom: 0 }}>
+        <button onClick={onBack} style={{ background: 'none', border: 'none', color: '#2d6cdf', cursor: 'pointer', fontSize: 15 }}>← Back to log in</button>
+      </p>
+    </Shell>
+  )
+}
+
+function JoinScreen({ onBack, onJoined, goOrganizer }) {
+  const [code, setCode] = useState(INVITE.join || '')
+  const [name, setName] = useState('')
+  const [phone, setPhone] = useState('')
+  const [pin, setPin] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  async function submit(e) {
+    e.preventDefault()
+    setError('')
+    const c = normCode(code)
+    const ph = cleanPhone(phone)
+    if (!c) return setError('Enter the Join Code, e.g. UMOJA-4821.')
+    if (!/^[A-Z0-9-]+$/.test(c)) return setError('A Join Code has only letters, numbers and a dash, e.g. UMOJA-4821.')
+    if (!name.trim()) return setError('Enter your name.')
+    if (!ph) return setError('Enter your phone number, e.g. 0712345678.')
+    if (!/^\d{6}$/.test(pin) || pin === DEFAULT_PIN) return setError(`Choose a 6-number PIN (not ${DEFAULT_PIN}).`)
+    setBusy(true)
+    try {
+      const { member } = await callAdmin('join_chama', { code: c, name: name.trim(), phone: ph, pin, chair: INVITE.chair })
+      await signInWith(ph, pin)
+      notify('member_joined', member.id)
+      onJoined(member)
+    } catch (err) {
+      setError(err.message || String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Shell title="Join a chama">
+      {INVITE.chair && <p style={{ background: '#fff8e1', padding: '8px 12px', borderRadius: 8 }}>You were invited as the <b>Chair</b>. Join below and the chama becomes yours.</p>}
+      <p style={{ color: '#666', marginTop: 0 }}>Type the Join Code you got from your Chair, Treasurer or Secretary, then choose your own 6-number PIN.</p>
+      <form onSubmit={submit}>
+        <input placeholder="Join Code e.g. UMOJA-4821" value={code} onChange={(e) => setCode(e.target.value)} style={full} />
+        <input placeholder="Your name" value={name} onChange={(e) => setName(e.target.value)} style={full} />
+        <input placeholder="Your phone e.g. 0712345678" inputMode="tel" value={phone} onChange={(e) => setPhone(e.target.value)} style={full} />
+        <input placeholder="Choose a PIN (6 numbers)" type="password" inputMode="numeric" maxLength={6} autoComplete="off" value={pin} onChange={(e) => setPin(e.target.value.replace(/\D/g, '').slice(0, 6))} style={full} />
+        <button type="submit" disabled={busy} style={{ ...styles.button, width: '100%' }}>{busy ? 'Joining...' : 'Join chama'}</button>
+      </form>
+      {error && <p style={{ color: 'red' }}>{error}</p>}
+      <p style={{ textAlign: 'center', marginBottom: 4 }}>
+        <button onClick={goOrganizer} style={{ background: 'none', border: 'none', color: '#8a5a00', cursor: 'pointer', fontSize: 15 }}>No code? My chama is not here yet</button>
+      </p>
+      <p style={{ textAlign: 'center', margin: 0 }}>
         <button onClick={onBack} style={{ background: 'none', border: 'none', color: '#2d6cdf', cursor: 'pointer', fontSize: 15 }}>← Back to log in</button>
       </p>
     </Shell>
@@ -445,6 +668,9 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
   const [tab, setTab] = useState('chama')
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
+  const [errWhere, setErrWhere] = useState('top') // which part of the screen shows the current error
+  const [showPin, setShowPin] = useState(false)
+  const [statusMap, setStatusMap] = useState({}) // who has paid this month (Paid / Not Yet only, for people who cannot see others' payments)
 
   // forms
   const [amountInput, setAmountInput] = useState('')
@@ -517,21 +743,58 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
   }, [chama])
 
   // run an action, show any error at the top, then refresh the data
-  async function act(fn) {
+  // act(fn) shows a failure at the top; act('where', fn) shows it next to the place that was used (see errAt)
+  async function act(a, b) {
+    const fn = typeof a === 'function' ? a : b
+    const where = typeof a === 'function' ? 'top' : a
     setErr(''); setBusy(true)
-    try { await fn(); await reload() } catch (e) { setErr(e.message || String(e)) }
+    try { await fn(); await reload() } catch (e) { setErrWhere(where); setErr(e.message || String(e)) }
     setBusy(false)
   }
+  const errAt = (where) => (err && errWhere === where
+    ? <p style={{ color: 'red', background: '#ffe8e8', padding: '8px 12px', borderRadius: 8, width: '100%', boxSizing: 'border-box', margin: '8px 0 0' }}>Error: {err}</p>
+    : null)
 
   const me = members.find((m) => m.id === meId) || meFallback
   const role = roleOf(me)
   const isChair = role === 'chairperson'
-  const isTreasurer = role === 'treasurer'
+  const isOrganizer = role === 'organizer'
+  const isTreasurer = role === 'treasurer' || isOrganizer // the Organizer records and confirms money until a Treasurer is chosen
+  const canAdmin = isChair || isOrganizer
   const isSecretary = role === 'secretary'
   const isOfficial = OFFICIAL.includes(role)
-  const hasSecretary = members.some((m) => roleOf(m) === 'secretary')
-  const canManageMembers = isSecretary || isChair // Secretary's job; Chairperson can also do it so the chama never stops
+  const canManageMembers = isSecretary || canAdmin // Secretary's job; Chairperson / Organizer can also do it so the chama never stops
   const canMeeting = canManageMembers
+
+  // The Organizer acts as Treasurer until a real Treasurer exists
+  const actingRole = isOrganizer ? 'treasurer' : role
+  // The status itself records who must confirm (pending_secretary etc.)
+  const canConfirmPayment = (p) => {
+    const s = pstatus(p)
+    if (!['pending_treasurer', 'pending_secretary', 'pending_chairperson'].includes(s)) return false
+    if (p.member_id === me.id) return false // nobody confirms their own payment
+    return s === 'pending_' + actingRole
+  }
+  // loan repayments follow the same circle as payments
+  const canConfirmRepayment = (r) => {
+    if (r.status !== 'pending') return false // repayments use the plain 'pending' status
+    const loan = loans.find((l) => l.id === r.loan_id)
+    const borrower = members.find((m) => m.id === loan?.member_id)
+    if (!loan || !borrower || borrower.id === me.id) return false
+    return confirmerRoleFor(borrower) === actingRole
+  }
+
+  // members cannot read each other's payments, so ask the database for Paid / Not Yet only (no amounts)
+  useEffect(() => {
+    if (!chama || isOfficial) return
+    let cancelled = false
+    supabase.rpc('month_status', { c: chamaId, m: checkMonth }).then(({ data, error }) => {
+      if (cancelled || error) return
+      setStatusMap(Object.fromEntries((data || []).map((r) => [r.member_id, r.is_paid])))
+    })
+    return () => { cancelled = true }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chamaId, checkMonth, tab, payments, chama?.monthly_amount, isOfficial])
 
   // if I was removed from the chama, log me out
   useEffect(() => {
@@ -544,6 +807,7 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
   const nameOf = (id) => members.find((m) => m.id === id)?.full_name || 'Unknown member'
   const mine = (memberId) => isOfficial || memberId === me.id
   const monthlyAmount = chama.monthly_amount || 0
+  const isBroken = chama.status === 'broken' || chama.is_broken === true
 
   // loan approval rule: nobody approves their own loan. Chairperson approves; if the borrower IS the Chairperson, the Treasurer does.
   const approverRoleFor = (loan) => (roleOf(members.find((m) => m.id === loan.member_id)) === 'chairperson' ? 'treasurer' : 'chairperson')
@@ -555,67 +819,68 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
   const requestedLoans = loans.filter((l) => l.status === 'requested' || l.status === 'declined')
 
   // ---------- chama tab actions ----------
-  const saveMonthly = () => act(async () => {
-    if (!isChair) fail('Only the Chairperson can change the monthly amount.')
+  const saveMonthly = () => act('monthly', async () => {
+    if (!canAdmin) fail('Only the Chairperson or Organizer can change the monthly amount.')
     const v = Number(amountInput)
     if (!Number.isInteger(v) || v <= 0) fail('Enter a whole number above 0, e.g. 500.')
     const { error } = await supabase.from('chamas').update({ monthly_amount: v }).eq('id', chamaId)
     if (error) throw error
   })
-  const saveMeeting = () => act(async () => {
+  const saveMeeting = () => act('meeting', async () => {
     if (!canMeeting) fail('Only the Secretary can change the meeting.')
     if (!mWhen) fail('Pick the meeting date and time.')
     if (!mPlace.trim()) fail('Enter where the meeting will be.')
     const { error } = await supabase.from('chamas').update({ next_meeting_at: new Date(mWhen).toISOString(), next_meeting_place: mPlace.trim() }).eq('id', chamaId)
     if (error) throw error
   })
-  const saveGroup = () => act(async () => {
-    if (!isChair) fail('Only the Chairperson can edit the group.')
+  const createJoinCode = () => act('joincode', async () => {
+    if (!canAdmin) fail('Only the Chairperson or Organizer can create the Join Code.')
+    for (let i = 0; i < 6; i++) {
+      const code = makeJoinCode(chama.name)
+      const taken = await supabase.from('chamas').select('id').ilike('join_code', code).limit(1)
+      if (taken.error) throw taken.error
+      if (taken.data.length) continue
+      const { error } = await supabase.from('chamas').update({ join_code: code }).eq('id', chamaId)
+      if (error) throw error
+      return
+    }
+    fail('Could not make a join code. Please try again.')
+  })
+  const saveGroup = () => act('group', async () => {
+    if (!canAdmin) fail('Only the Chairperson or Organizer can edit the group.')
     if (!gName.trim()) fail('Enter the chama name.')
     const pay = checkPayDetails(gType, gNumber, gPayName)
     if (pay.error) fail(pay.error)
     const { error } = await supabase.from('chamas').update({ name: gName.trim(), payment_type: gType, payment_number: pay.number, payment_name: pay.name }).eq('id', chamaId)
     if (error) throw error
   })
-  const approveReset = (r) => act(async () => {
+  const approveReset = (r) => act('resets', async () => {
     if (!isOfficial) fail('Only an official can approve PIN resets.')
     if (r.member_id === me.id) fail('Ask another official to approve your own request.')
-    const target = members.find((m) => m.id === r.member_id)
-    if (!target) fail('Member not found.')
-    const pin_code = await hashPin(DEFAULT_PIN, target.phone)
-    const a = await supabase.from('members').update({ pin_code, must_change_pin: true }).eq('id', target.id)
-    if (a.error) throw a.error
-    const b = await supabase.from('pin_reset_requests').update({ status: 'approved', handled_by: me.id, handled_at: new Date().toISOString() }).eq('id', r.id)
-    if (b.error) throw b.error
-    alert(`${target.full_name}'s PIN is now ${DEFAULT_PIN}. Tell them to log in and choose a new PIN.`)
+    const res = await callAdmin('approve_reset', { requestId: r.id })
+    alert(`${res.name}'s PIN is now ${DEFAULT_PIN}. Tell them to log in and choose a new PIN.`)
   })
-  const declineReset = (r) => act(async () => {
+  const declineReset = (r) => act('resets', async () => {
     if (!isOfficial) fail('Only an official can decline PIN resets.')
     const { error } = await supabase.from('pin_reset_requests').update({ status: 'rejected', handled_by: me.id, handled_at: new Date().toISOString() }).eq('id', r.id)
     if (error) throw error
   })
-  const deleteChama = () => act(async () => {
+  const deleteChama = () => act('danger', async () => {
     if (!isChair) fail('Only the Chairperson can delete the chama.')
     if (window.prompt(`This ERASES "${chama.name}" with all members, payments and loans.\n\nType DELETE to confirm.`) !== 'DELETE') return
-    for (const q of [
-      supabase.from('payments').delete().eq('chama_id', chamaId),
-      supabase.from('loans').delete().eq('chama_id', chamaId),
-    ]) { const r = await q; if (r.error) throw r.error }
-    const m = await supabase.from('members').delete().eq('chama_id', chamaId)
-    if (m.error) throw m.error
-    const c = await supabase.from('chamas').delete().eq('id', chamaId)
-    if (c.error) throw c.error
+    await callAdmin('delete_chama', { chamaId })
     onLogout()
   })
 
   // ---------- payments ----------
   const resetPayForm = () => { setEditPayId(null); setPayMember(''); setPayAmount(''); setPayCode(''); setPayMonth(thisMonth()); setPayDate(todayISO()) }
   const startEditPayment = (p) => {
+    if (p.member_id === me.id) { setErrWhere('pay-list'); setErr('You cannot edit your own payment.'); return }
     setEditPayId(p.id); setPayMember(p.member_id); setPayAmount(String(p.amount)); setPayMonth(p.month || thisMonth())
     setPayDate(p.paid_on || String(p.created_at).slice(0, 10)); setPayCode(p.mpesa_code || ''); setErr('')
     try { window.scrollTo({ top: 0, behavior: 'smooth' }) } catch {}
   }
-  const submitPayment = () => act(async () => {
+  const submitPayment = () => act('pay-form', async () => {
     const memberId = isTreasurer ? payMember : me.id
     const amount = Number(payAmount)
     const code = payCode.trim().toUpperCase()
@@ -630,39 +895,57 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
     let result
     if (editPayId) {
       if (!isTreasurer) fail('Only the Treasurer can edit payments.')
+      const original = payments.find((p) => p.id === editPayId)
+      if (!original) fail('Payment not found.')
+      if (original.member_id === me.id) fail('You cannot edit your own payment.')
+      if (memberId === me.id) fail('You cannot change a payment to be your own.')
       result = await supabase.from('payments').update(row).eq('id', editPayId)
     } else {
-      // Treasurer records are confirmed straight away; everyone else's start as PENDING
+      // Recorded by the Treasurer for ANOTHER member -> that member must say Yes/No first (pending_member).
+      // Otherwise it waits for whoever confirms this payer (Treasurer / Secretary / Chairperson).
+      const payer = members.find((m) => m.id === memberId) || me
+      const confirmer = confirmerRoleFor(payer)
+      const status = isTreasurer && memberId !== me.id ? 'pending_member' : 'pending_' + confirmer
       result = await supabase.from('payments').insert({
-        ...row, chama_id: chamaId, type: 'contribution',
-        status: isTreasurer ? 'confirmed' : 'pending', confirmed_by: isTreasurer ? me.id : null,
+        ...row, chama_id: chamaId, type: 'contribution', status, confirmed_by: null,
       }).select().single()
     }
     if (result.error) throw result.error
-    if (!editPayId && isTreasurer && result.data?.id) notify('payment_confirmed', result.data.id)
     resetPayForm()
   })
-  const confirmPayment = (p) => act(async () => {
-    if (!isTreasurer) fail('Only the Treasurer can confirm payments.')
+  // the member the payment is for answers Yes (-> waits for the right official) or No (-> rejected)
+  const memberConfirmPayment = (p, yes) => act('pay-yesno', async () => {
+    if (p.member_id !== me.id) fail('Only the member this payment is for can answer.')
+    if (p.status !== 'pending_member') fail('This payment is no longer waiting for you.')
+    if (!yes && !window.confirm('Are you sure you did NOT make this payment? It will be rejected.')) return
+    const payer = members.find((m) => m.id === p.member_id) || me
+    const next = 'pending_' + confirmerRoleFor(payer)
+    const { error } = await supabase.from('payments').update({ status: yes ? next : 'rejected' }).eq('id', p.id)
+    if (error) throw error
+  })
+  const confirmPayment = (p) => act('pay-pending', async () => {
+    if (p.member_id === me.id) fail('You cannot confirm your own payment.')
+    if (!canConfirmPayment(p)) fail(`Only the ${confirmerLabelFor(p) || 'right official'} can confirm this payment.`)
     const { error } = await supabase.from('payments').update({ status: 'confirmed', confirmed_by: me.id }).eq('id', p.id)
     if (error) throw error
     notify('payment_confirmed', p.id)
   })
-  const rejectPayment = (p) => act(async () => {
-    if (!isTreasurer) fail('Only the Treasurer can reject payments.')
+  const rejectPayment = (p) => act('pay-pending', async () => {
+    if (!canConfirmPayment(p)) fail('You cannot reject this payment.')
     if (!window.confirm(`Reject ${nameOf(p.member_id)}'s payment ${p.mpesa_code || ''}? Use this when the code does not match an M-Pesa message.`)) return
     const { error } = await supabase.from('payments').update({ status: 'rejected', confirmed_by: me.id }).eq('id', p.id)
     if (error) throw error
   })
-  const deletePayment = (p) => act(async () => {
-    if (!isTreasurer) fail('Only the Treasurer can delete payments.')
+  const deletePayment = (p) => act('pay-list', async () => {
+    if (!isChair) fail('Only the Chairperson can delete payments.')
+    if (!isBroken) fail('Payments can only be deleted after the chama is broken.')
     if (!window.confirm(`Delete ${nameOf(p.member_id)}'s payment of ${kes(p.amount)} (${p.mpesa_code || 'no code'})?`)) return
     const { error } = await supabase.from('payments').delete().eq('id', p.id)
     if (error) throw error
   })
 
   // ---------- loans ----------
-  const requestLoan = () => act(async () => {
+  const requestLoan = () => act('loan-request', async () => {
     const amount = Number(reqAmount)
     if (!Number.isInteger(amount) || amount <= 0) fail('Enter the amount you want to borrow, e.g. 5000.')
     if (reqReturn && reqReturn < todayISO()) fail('The return date cannot be in the past.')
@@ -673,7 +956,7 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
     if (error) throw error
     setReqAmount(''); setReqReturn('')
   })
-  const approveLoan = (l) => act(async () => {
+  const approveLoan = (l) => act('loan-requests', async () => {
     if (!canApproveLoan(l)) fail(l.member_id === me.id ? 'You cannot approve your own loan.' : `Only the ${roleLabel(approverRoleFor(l))} can approve this loan.`)
     const interest = apprInterest === '' ? 0 : Number(apprInterest)
     if (isNaN(interest) || interest < 0 || interest > 100) fail('Interest must be a percent between 0 and 100 (leave empty for none).')
@@ -684,24 +967,24 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
     notify('loan_approved', l.id)
     setApprId(null); setApprInterest(''); setApprType('once')
   })
-  const declineLoan = (l) => act(async () => {
+  const declineLoan = (l) => act('loan-requests', async () => {
     if (!canApproveLoan(l)) fail('You cannot decline this loan.')
     const { error } = await supabase.from('loans').update({ status: 'declined', approved_by: me.id }).eq('id', l.id)
     if (error) throw error
   })
-  const cancelRequest = (l) => act(async () => {
+  const cancelRequest = (l) => act('loan-requests', async () => {
     if (l.member_id !== me.id) fail('You can only cancel your own request.')
     const { error } = await supabase.from('loans').delete().eq('id', l.id)
     if (error) throw error
   })
-  const deleteLoan = (l) => act(async () => {
-    if (!isChair) fail('Only the Chairperson can delete loans.')
+  const deleteLoan = (l) => act('repay-' + l.id, async () => {
+    if (!isChair || !isBroken) fail('Only the Chairperson can delete this, after the chama is marked broken.')
     if (!window.confirm(`Delete ${nameOf(l.member_id)}'s loan of ${kes(l.amount)} and its repayments?`)) return
     const { error } = await supabase.from('loans').delete().eq('id', l.id)
     if (error) throw error
   })
   const openRepay = (l) => { setRepLoanId(l.id); setRepAmount(''); setRepDate(todayISO()); setRepCode(''); setErr('') }
-  const addRepayment = (l) => act(async () => {
+  const addRepayment = (l) => act('repay-' + l.id, async () => {
     const amount = Number(repAmount)
     const code = repCode.trim().toUpperCase()
     const balance = infoOf(l).balance
@@ -712,66 +995,60 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
     if (repayments.some((r) => pstatus(r) !== 'rejected' && r.mpesa_code === code) ||
         payments.some((p) => pstatus(p) !== 'rejected' && p.mpesa_code === code)) fail('This M-Pesa code was already used for another payment.')
     if (!isTreasurer && l.member_id !== me.id) fail('You can only repay your own loan.')
+    // The Treasurer's entry counts as confirmed only for loans she is allowed to confirm (members' and the Chair's).
+    // Her own loan, and the Secretary's loan, wait for the Secretary / Chairperson.
+    const borrower = members.find((m) => m.id === l.member_id)
+    const selfConfirm = isTreasurer && l.member_id !== me.id && confirmerRoleFor(borrower) === 'treasurer'
     const { error } = await supabase.from('loan_repayments').insert({
       loan_id: l.id, amount, mpesa_code: code, paid_on: repDate,
-      status: isTreasurer ? 'confirmed' : 'pending', confirmed_by: isTreasurer ? me.id : null,
+      status: selfConfirm ? 'confirmed' : 'pending', confirmed_by: selfConfirm ? me.id : null,
     })
     if (error) throw error
     setRepLoanId(null)
   })
-  const confirmRepayment = (r) => act(async () => {
-    if (!isTreasurer) fail('Only the Treasurer can confirm loan repayments.')
+  const confirmRepayment = (r) => act('repay-' + r.loan_id, async () => {
+    if (!canConfirmRepayment(r)) fail('You cannot decide this repayment.')
     const { error } = await supabase.from('loan_repayments').update({ status: 'confirmed', confirmed_by: me.id }).eq('id', r.id)
     if (error) throw error
   })
-  const rejectRepayment = (r) => act(async () => {
-    if (!isTreasurer) fail('Only the Treasurer can reject loan repayments.')
+  const rejectRepayment = (r) => act('repay-' + r.loan_id, async () => {
+    if (!canConfirmRepayment(r)) fail('You cannot decide this repayment.')
     if (!window.confirm(`Reject this repayment ${r.mpesa_code || ''}?`)) return
     const { error } = await supabase.from('loan_repayments').update({ status: 'rejected', confirmed_by: me.id }).eq('id', r.id)
     if (error) throw error
   })
-  const deleteRepayment = (r) => act(async () => {
-    if (!isTreasurer) fail('Only the Treasurer can delete repayments.')
+  const deleteRepayment = (r) => act('repay-' + r.loan_id, async () => {
+    if (!isChair || !isBroken) fail('Only the Chairperson can delete this, after the chama is marked broken.')
     if (!window.confirm(`Delete this repayment of ${kes(r.amount)}?`)) return
     const { error } = await supabase.from('loan_repayments').delete().eq('id', r.id)
     if (error) throw error
   })
 
   // ---------- members ----------
-  const addMember = () => act(async () => {
+  const addMember = () => act('member-add', async () => {
     if (!canManageMembers) fail('Only the Secretary or Chairperson can add members.')
     const ph = cleanPhone(nPhone)
     if (!nName.trim()) fail('Enter the name.')
     if (!ph) fail('Enter a valid phone number, e.g. 0712345678.')
-    if (!/^\d{4}$/.test(nPin)) fail('Give a temporary PIN of 4 numbers. The member will choose their own at first login.')
+    if (!/^\d{6}$/.test(nPin)) fail('Give a temporary PIN of 6 numbers. The member will choose their own at first login.')
     if (members.some((m) => m.phone === ph)) fail('A member with this phone number already exists.')
-    const pin_code = await hashPin(nPin, ph)
-    const { data: added, error } = await supabase.from('members').insert({
-      chama_id: chamaId, full_name: nName.trim(), phone: ph, pin_code, role: 'member', status: 'active', must_change_pin: true,
-    }).select().single()
-    if (error) throw error
-    if (added?.id) notify('member_joined', added.id)
+    const res = await callAdmin('add_member', { chamaId, name: nName.trim(), phone: ph, pin: nPin })
+    if (res.member?.id) notify('member_joined', res.member.id)
+    if (res.existing) alert('This person already has an account, so they log in with their existing PIN.')
     setNName(''); setNPhone(''); setNPin('')
   })
   const startEdit = (m) => { setEditId(m.id); setEName(m.full_name); setEPhone(m.phone); setErr('') }
-  const saveEdit = (m) => act(async () => {
+  const saveEdit = (m) => act('member-edit-' + m.id, async () => {
     if (!canManageMembers) fail('Only the Secretary or Chairperson can edit members.')
     const ph = cleanPhone(ePhone)
     if (!eName.trim()) fail('Enter the name.')
     if (!ph) fail('Enter a valid phone number, e.g. 0712345678.')
-    if (members.some((x) => x.phone === ph && x.id !== m.id)) fail('Another member already has this phone number.')
-    const update = { full_name: eName.trim(), phone: ph }
-    if (ph !== m.phone) {
-      // the PIN is tied to the phone number, so a new number gets the reset PIN
-      update.pin_code = await hashPin(DEFAULT_PIN, ph)
-      update.must_change_pin = true
-      alert(`Phone number changed. ${eName.trim()}'s PIN is now ${DEFAULT_PIN} and they must choose a new one at login.`)
-    }
-    const { error } = await supabase.from('members').update(update).eq('id', m.id)
+    if (ph !== m.phone) fail('Phone numbers cannot be changed yet. If a number is wrong, delete the member and add them again.')
+    const { error } = await supabase.from('members').update({ full_name: eName.trim() }).eq('id', m.id)
     if (error) throw error
     setEditId(null)
   })
-  const deleteMember = (m) => act(async () => {
+  const deleteMember = (m) => act('members-list', async () => {
     if (!canManageMembers) fail('Only the Secretary or Chairperson can delete members.')
     if (m.id === me.id) fail('You cannot delete yourself.')
     if (roleOf(m) !== 'member') fail(`${m.full_name} is the ${roleLabel(roleOf(m))}. The Chairperson must change their role first.`)
@@ -782,7 +1059,7 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
         : error.message.includes('loans') ? `Cannot delete ${m.full_name} because they have loans recorded.` : error.message)
     }
   })
-  const changeRole = (m, newRole) => act(async () => {
+  const changeRole = (m, newRole) => act('members-list', async () => {
     if (!isChair) fail('Only the Chairperson can change roles.')
     if (newRole === roleOf(m)) return
     if (m.id === me.id) fail('To hand over the chair, open the other member and set THEIR role to Chairperson.')
@@ -802,7 +1079,9 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
 
   // ---------- derived ----------
   const visiblePayments = payments.filter((p) => mine(p.member_id))
-  const pendingPayments = visiblePayments.filter((p) => pstatus(p) === 'pending')
+  const pendingPayments = visiblePayments.filter((p) => ['pending_treasurer', 'pending_secretary', 'pending_chairperson'].includes(pstatus(p)))
+  const toConfirmByMe = payments.filter((p) => pstatus(p) === 'pending_member' && p.member_id === me.id) // Yes / No box
+  const waitingForMember = visiblePayments.filter((p) => pstatus(p) === 'pending_member' && p.member_id !== me.id)
   const rejectedPayments = visiblePayments.filter((p) => pstatus(p) === 'rejected')
   const confirmedPayments = visiblePayments.filter((p) => pstatus(p) === 'confirmed')
   const groups = {}
@@ -810,12 +1089,12 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
   const monthKeys = Object.keys(groups).sort((a, b) => b.localeCompare(a))
   const monthOptions = Array.from(new Set([...recentMonths(), ...monthKeys.filter(Boolean)])).sort((a, b) => b.localeCompare(a))
 
-  const statusList = members
-    .filter((m) => mine(m.id))
-    .map((m) => {
-      const paid = payments.filter((p) => p.member_id === m.id && p.month === checkMonth && pstatus(p) === 'confirmed').reduce((s, p) => s + p.amount, 0)
-      return { member: m, paid, isPaid: monthlyAmount > 0 && paid >= monthlyAmount }
-    })
+  // everyone sees everyone's Paid / Not Yet; only officials also see part-payment amounts
+  const statusList = members.map((m) => {
+    if (!isOfficial) return { member: m, paid: 0, isPaid: !!statusMap[m.id] }
+    const paid = payments.filter((p) => p.member_id === m.id && p.month === checkMonth && pstatus(p) === 'confirmed').reduce((s, p) => s + p.amount, 0)
+    return { member: m, paid, isPaid: monthlyAmount > 0 && paid >= monthlyAmount }
+  })
   const paidCount = statusList.filter((x) => x.isPaid).length
 
   const owingList = members
@@ -829,8 +1108,8 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
   const othersResets = resets.filter((r) => r.member_id !== me.id)
   const badge = {
     chama: isOfficial ? othersResets.length : 0,
-    payments: isTreasurer ? payments.filter((p) => pstatus(p) === 'pending').length : 0,
-    loans: loans.filter((l) => l.status === 'requested' && canApproveLoan(l)).length + (isTreasurer ? repayments.filter((r) => pstatus(r) === 'pending').length : 0),
+    payments: payments.filter(canConfirmPayment).length + toConfirmByMe.length,
+    loans: loans.filter((l) => l.status === 'requested' && canApproveLoan(l)).length + repayments.filter(canConfirmRepayment).length,
   }
   const tabs = [
     { id: 'chama', label: 'Chama', badge: badge.chama },
@@ -853,11 +1132,25 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
             {me.full_name} • {pill('#fff3d6', '#8a5a00', roleLabel(role))}
           </div>
         </div>
-        <button onClick={onLogout} style={{ ...styles.small, background: '#666', padding: '8px 14px' }}>Log out</button>
+        <span style={{ display: 'flex', gap: 6 }}>
+          <button onClick={() => setShowPin((v) => !v)} style={{ ...styles.small, background: '#2d6cdf', padding: '8px 14px' }}>Change PIN</button>
+          <button onClick={onLogout} style={{ ...styles.small, background: '#666', padding: '8px 14px' }}>Log out</button>
+        </span>
       </div>
 
+      {chama.chair_confirmed === false && (
+        <div style={{ background: '#fff3d6', border: '2px solid #e0a800', borderRadius: 12, padding: '10px 14px', marginTop: 14 }}>
+          <b>⏳ Waiting for Chair to Confirm</b>
+          <div style={{ fontSize: 13, color: '#6b4a00' }}>
+            {isOrganizer ? 'You are the Organizer. Invite your Chair below. Everything you record stays when they claim the chama.' : 'This chama was started by an Organizer. Loans wait for the Chair to approve them.'}
+          </div>
+        </div>
+      )}
+
+      {showPin && <ChangeMyPin phone={me.phone} onClose={() => setShowPin(false)} />}
+
       {/* where to send money: always visible, on every tab */}
-      <PayBox chama={chama} onFix={isChair ? () => { setTab('chama'); setErr('') } : null} />
+      <PayBox chama={chama} onFix={canAdmin ? () => { setTab('chama'); setErr('') } : null} />
 
       {/* tabs */}
       <div style={{ display: 'flex', gap: 6, margin: '16px 0', overflowX: 'auto' }}>
@@ -869,11 +1162,15 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
         ))}
       </div>
 
-      {err && <p style={{ color: 'red', background: '#ffe8e8', padding: '8px 12px', borderRadius: 8 }}>Error: {err}</p>}
+      {errAt('top')}
 
       {/* ============================ CHAMA TAB ============================ */}
       {tab === 'chama' && (
         <>
+          {chama.chair_confirmed === false && !isOrganizer && <><ClaimChair chama={chama} me={me} onClaimed={reload} setErr={(m) => { setErrWhere('claim'); setErr(m) }} />{errAt('claim')}</>}
+          {canManageMembers && (chama.join_code
+            ? <InvitePanel chama={chama} canChairInvite={isOrganizer && chama.chair_confirmed === false} />
+            : canAdmin && <div style={styles.card}><b>No Join Code yet.</b> <button onClick={createJoinCode} disabled={busy} style={styles.button}>Create Join Code</button>{errAt('joincode')}</div>)}
           {/* meeting */}
           <div style={{ ...styles.card, background: '#f3f0ff', border: '1px solid #ddd6fb' }}>
             <div style={{ fontWeight: 700 }}>
@@ -884,12 +1181,13 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
                 <input type="datetime-local" value={mWhen} onChange={(e) => setMWhen(e.target.value)} style={styles.input} />
                 <input placeholder="Place e.g. Mary's house, Rongai" value={mPlace} onChange={(e) => setMPlace(e.target.value)} style={styles.input} />
                 <button onClick={saveMeeting} disabled={busy} style={styles.button}>Save meeting</button>
+                {errAt('meeting')}
               </div>
             )}
           </div>
 
-          {/* edit group (Chairperson) */}
-          {isChair && (
+          {/* edit group (Chairperson / Organizer) */}
+          {canAdmin && (
             <div style={styles.card}>
               <div style={{ fontWeight: 700 }}>Edit group</div>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
@@ -900,6 +1198,7 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
                 <input placeholder={gType === 'Pochi' ? 'e.g. 0712345678' : 'e.g. 123456'} value={gNumber} onChange={(e) => setGNumber(e.target.value)} style={styles.input} />
                 <input placeholder="Name on number" value={gPayName} onChange={(e) => setGPayName(e.target.value)} style={styles.input} />
                 <button onClick={saveGroup} disabled={busy} style={styles.button}>Save group</button>
+                {errAt('group')}
               </div>
             </div>
           )}
@@ -907,10 +1206,11 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
           {/* monthly amount */}
           <div style={styles.card}>
             <div style={{ fontWeight: 700 }}>Monthly contribution: {monthlyAmount > 0 ? kes(monthlyAmount) : 'not set'}</div>
-            {isChair && (
+            {canAdmin && (
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
                 <input type="number" min="1" value={amountInput} onChange={(e) => setAmountInput(e.target.value)} style={styles.input} />
                 <button onClick={saveMonthly} disabled={busy} style={styles.button}>Save amount</button>
+                {errAt('monthly')}
               </div>
             )}
           </div>
@@ -940,6 +1240,7 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
                   ))}
                 </div>
               )}
+              {errAt('resets')}
               <p style={{ fontSize: 12, color: '#888', marginTop: -8 }}>Approving sets the member's PIN to {DEFAULT_PIN}. They must choose a new PIN when they log in.</p>
             </div>
           )}
@@ -947,13 +1248,13 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
           {/* who hasn't paid */}
           <div style={{ marginBottom: 20 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
-              <h3 style={{ margin: 0 }}>{isOfficial ? "Who hasn't paid" : 'My status'}</h3>
+              <h3 style={{ margin: 0 }}>Who has paid</h3>
               <select value={checkMonth} onChange={(e) => setCheckMonth(e.target.value)} style={{ ...styles.input, flex: 'none' }}>
                 {monthOptions.map((k) => <option key={k} value={k}>{monthLabel(k)}</option>)}
               </select>
             </div>
             {monthlyAmount <= 0 && <p style={{ color: '#8a5a00', background: '#fff3d6', padding: '10px 12px', borderRadius: 8 }}>The monthly amount is not set yet.</p>}
-            {isOfficial && monthlyAmount > 0 && members.length > 0 && <div style={{ fontSize: 13, color: '#555', marginBottom: 6 }}>{paidCount} of {members.length} paid for {monthLabel(checkMonth)}</div>}
+            {monthlyAmount > 0 && members.length > 0 && <div style={{ fontSize: 13, color: '#555', marginBottom: 6 }}>{paidCount} of {members.length} paid for {monthLabel(checkMonth)}</div>}
             <div style={styles.box}>
               {statusList.map(({ member, paid, isPaid }) => (
                 <div key={member.id} style={{ ...styles.row, padding: '9px 14px' }}>
@@ -965,13 +1266,14 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
                 </div>
               ))}
             </div>
-            <p style={{ fontSize: 12, color: '#888', marginTop: -8 }}>Only payments the Treasurer has confirmed count as paid.</p>
+            <p style={{ fontSize: 12, color: '#888', marginTop: -8 }}>Only confirmed payments count as paid.</p>
           </div>
 
           {isChair && (
             <div style={{ border: '2px solid #ffd0d0', borderRadius: 10, padding: 14 }}>
               <b style={{ color: '#c0392b' }}>Danger zone</b>
               <div style={{ marginTop: 8 }}><button onClick={deleteChama} disabled={busy} style={del}>Delete this chama</button></div>
+              {errAt('danger')}
             </div>
           )}
         </>
@@ -980,8 +1282,29 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
       {/* ============================ PAYMENTS TAB ============================ */}
       {tab === 'payments' && (
         <>
-          <h3>{editPayId ? 'Edit payment' : isTreasurer ? 'Record payment' : 'I paid — submit my payment'}</h3>
-          {!isTreasurer && <p style={{ color: '#666', marginTop: 0 }}>Enter the M-Pesa code from your message. The Treasurer will check it and confirm.</p>}
+          {/* Yes / No box: the Treasurer recorded a payment for ME */}
+          {toConfirmByMe.length > 0 && (
+            <div style={{ border: '2px solid #2d6cdf', background: '#eef5ff', borderRadius: 12, padding: 14, marginBottom: 18 }}>
+              <b>Please confirm ({toConfirmByMe.length})</b>
+              {toConfirmByMe.map((p) => (
+                <div key={p.id} style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid #c9dcf7' }}>
+                  <div>The Treasurer recorded <b>{kes(p.amount)}</b> as paid by you for <b>{monthLabel(p.month)}</b>.</div>
+                  <div style={{ fontSize: 12, color: '#555', margin: '4px 0 8px' }}>M-Pesa code {p.mpesa_code} • paid {fmtDate(p.paid_on || p.created_at)}</div>
+                  {errAt('pay-yesno')}
+                  <div style={{ fontWeight: 600, marginBottom: 6 }}>Did you make this payment?</div>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button onClick={() => memberConfirmPayment(p, true)} disabled={busy} style={ok}>Yes, I paid</button>
+                    <button onClick={() => memberConfirmPayment(p, false)} disabled={busy} style={del}>No</button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          <h3>{editPayId ? 'Edit contribution' : isTreasurer ? 'Record monthly contribution' : 'I paid my monthly contribution'}</h3>
+          <p style={{ fontSize: 13, color: '#8a5a00', background: '#fff3d6', padding: '8px 12px', borderRadius: 8, marginTop: 0 }}>
+            This is for the monthly contribution only. To pay back a loan, go to the Loans tab.
+          </p>
+          {!isTreasurer && <p style={{ color: '#666', marginTop: 0 }}>Enter the M-Pesa code from your message. The right official will check it and confirm.</p>}
           <form onSubmit={(e) => { e.preventDefault(); submitPayment() }}
             style={{ display: 'flex', gap: 8, flexWrap: 'wrap', padding: editPayId ? 12 : 0, border: editPayId ? '2px solid #2d6cdf' : 'none', borderRadius: 10 }}>
             {isTreasurer && (
@@ -999,22 +1322,44 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
             </label>
             <input placeholder="M-Pesa code e.g. QK12345678" maxLength={10} value={payCode}
               onChange={(e) => setPayCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))} style={styles.input} />
-            <button type="submit" disabled={busy} style={styles.button}>{editPayId ? 'Save changes' : isTreasurer ? 'Record payment' : 'Submit payment'}</button>
+            <button type="submit" disabled={busy} style={styles.button}>{editPayId ? 'Save changes' : isTreasurer ? 'Record contribution' : 'Submit contribution'}</button>
             {editPayId && <button type="button" onClick={resetPayForm} style={styles.grey}>Cancel</button>}
+            {errAt('pay-form')}
           </form>
 
-          {/* waiting for confirmation */}
+          {/* recorded by the Treasurer, waiting for the member to say Yes / No */}
+          {waitingForMember.length > 0 && (
+            <>
+              <h3 style={{ marginTop: 24 }}>Waiting for the member to confirm ({waitingForMember.length})</h3>
+              <div style={{ ...styles.box, border: '1px solid #c9dcf7' }}>
+                {waitingForMember.map((p) => (
+                  <div key={p.id} style={{ ...styles.row, background: '#f4f8ff' }}>
+                    <span>
+                      <b>{nameOf(p.member_id)}</b> — {kes(p.amount)}
+                      <div style={{ fontSize: 12, color: '#2d6cdf' }}>WAITING FOR {nameOf(p.member_id).toUpperCase()} • {p.mpesa_code} • {monthLabel(p.month)}</div>
+                    </span>
+                    {isChair && isBroken && <button onClick={() => deletePayment(p)} style={del}>Delete</button>}
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+
+          {/* waiting for confirmation (Treasurer / Secretary / Chairperson, depending on the payer) */}
           {pendingPayments.length > 0 && (
             <>
-              <h3 style={{ marginTop: 24 }}>Waiting for Treasurer ({pendingPayments.length})</h3>
+              <h3 style={{ marginTop: 24 }}>Waiting for confirmation ({pendingPayments.length})</h3>
+              {errAt('pay-pending')}
               <div style={{ ...styles.box, border: '1px solid #f3dfa2' }}>
                 {pendingPayments.map((p) => (
                   <div key={p.id} style={{ ...styles.row, background: '#fff9e8' }}>
                     <span>
                       <b>{nameOf(p.member_id)}</b> — {kes(p.amount)}
-                      <div style={{ fontSize: 12, color: '#8a5a00' }}>PENDING • {p.mpesa_code} • {monthLabel(p.month)} • paid {fmtDate(p.paid_on || p.created_at)}</div>
+                      <div style={{ fontSize: 12, color: '#8a5a00' }}>
+                        WAITING FOR {confirmerLabelFor(p).toUpperCase()} • {p.mpesa_code} • {monthLabel(p.month)} • paid {fmtDate(p.paid_on || p.created_at)}
+                      </div>
                     </span>
-                    {isTreasurer && (
+                    {canConfirmPayment(p) && (
                       <span style={{ display: 'flex', gap: 6 }}>
                         <button onClick={() => confirmPayment(p)} disabled={busy} style={ok}>Confirm</button>
                         <button onClick={() => rejectPayment(p)} disabled={busy} style={del}>Reject</button>
@@ -1027,6 +1372,7 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
           )}
 
           <h3 style={{ marginTop: 24 }}>{isOfficial ? 'Confirmed payments' : 'My payment history'}</h3>
+          {errAt('pay-list')}
           {confirmedPayments.length === 0 && <p style={{ color: '#888' }}>No confirmed payments yet.</p>}
           {monthKeys.map((key) => {
             const list = groups[key]
@@ -1045,12 +1391,10 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
                       </div>
                     </span>
                     <span style={{ fontWeight: 600 }}>{kes(p.amount)}</span>
-                    {isTreasurer && (
-                      <span style={{ display: 'flex', gap: 6 }}>
-                        <button onClick={() => startEditPayment(p)} style={edit}>Edit</button>
-                        <button onClick={() => deletePayment(p)} style={del}>Delete</button>
-                      </span>
-                    )}
+                    <span style={{ display: 'flex', gap: 6 }}>
+                      {isTreasurer && p.member_id !== me.id && <button onClick={() => startEditPayment(p)} style={edit}>Edit</button>}
+                      {isChair && isBroken && <button onClick={() => deletePayment(p)} style={del}>Delete</button>}
+                    </span>
                   </div>
                 ))}
               </div>
@@ -1067,7 +1411,7 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
                       <b>{nameOf(p.member_id)}</b> — {kes(p.amount)}
                       <div style={{ fontSize: 12, color: '#c0392b' }}>Rejected • {p.mpesa_code} — the code did not match. Submit again with the right code.</div>
                     </span>
-                    {isTreasurer && <button onClick={() => deletePayment(p)} style={del}>Delete</button>}
+                    {isChair && isBroken && <button onClick={() => deletePayment(p)} style={del}>Delete</button>}
                   </div>
                 ))}
               </div>
@@ -1086,6 +1430,7 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
               <input type="date" value={reqReturn} onChange={(e) => setReqReturn(e.target.value)} style={{ ...styles.input, width: '100%', boxSizing: 'border-box' }} />
             </label>
             <button onClick={requestLoan} disabled={busy} style={styles.button}>Request loan</button>
+            {errAt('loan-request')}
           </div>
           <p style={{ fontSize: 12, color: '#888' }}>The Chairperson reviews your request and sets any interest when approving.</p>
 
@@ -1093,6 +1438,7 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
           {requestedLoans.filter((l) => mine(l.member_id)).length > 0 && (
             <>
               <h3 style={{ marginTop: 24 }}>Loan requests</h3>
+              {errAt('loan-requests')}
               <div style={styles.box}>
                 {requestedLoans.filter((l) => mine(l.member_id)).map((l) => (
                   <div key={l.id} style={{ borderBottom: '1px solid #eee' }}>
@@ -1178,19 +1524,18 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
                   <span>To repay: <b>{kes(owed)}</b></span><span>Repaid: <b>{kes(repaid)}</b></span>
                   <span>Balance: <b style={{ color: cleared ? '#0f7a5a' : '#c0392b' }}>{kes(balance)}</b></span>
                 </div>
+                {repLoanId !== l.id && errAt('repay-' + l.id)}
                 {reps.map((r) => (
-                  <div key={r.id} style={{ ...styles.row, padding: '8px 14px', fontSize: 13, background: pstatus(r) === 'pending' ? '#fff9e8' : '#fafafa' }}>
+                  <div key={r.id} style={{ ...styles.row, padding: '8px 14px', fontSize: 13, background: pstatus(r) === 'pending_treasurer' ? '#fff9e8' : '#fafafa' }}>
                     <span>
-                      ↳ {pstatus(r) === 'pending' ? 'PENDING ' : 'Repaid '}{kes(r.amount)}
+                      ↳ {pstatus(r) === 'confirmed' ? 'Repaid ' : 'PENDING '}{kes(r.amount)}
                       <span style={{ color: '#888' }}> • {r.mpesa_code || 'no code'} • {fmtDate(r.paid_on)}{r.confirmed_by ? ` • confirmed by ${nameOf(r.confirmed_by)}` : ''}</span>
                     </span>
-                    {isTreasurer && (
-                      <span style={{ display: 'flex', gap: 6 }}>
-                        {pstatus(r) === 'pending' && <button onClick={() => confirmRepayment(r)} disabled={busy} style={{ ...ok, padding: '4px 10px', fontSize: 12 }}>Confirm</button>}
-                        {pstatus(r) === 'pending' && <button onClick={() => rejectRepayment(r)} disabled={busy} style={{ ...del, padding: '4px 10px', fontSize: 12 }}>Reject</button>}
-                        {pstatus(r) === 'confirmed' && <button onClick={() => deleteRepayment(r)} style={{ ...del, padding: '4px 10px', fontSize: 12 }}>Delete</button>}
-                      </span>
-                    )}
+                    <span style={{ display: 'flex', gap: 6 }}>
+                      {canConfirmRepayment(r) && <button onClick={() => confirmRepayment(r)} disabled={busy} style={{ ...ok, padding: '4px 10px', fontSize: 12 }}>Confirm</button>}
+                      {canConfirmRepayment(r) && <button onClick={() => rejectRepayment(r)} disabled={busy} style={{ ...del, padding: '4px 10px', fontSize: 12 }}>Reject</button>}
+                      {isChair && isBroken && <button onClick={() => deleteRepayment(r)} style={{ ...del, padding: '4px 10px', fontSize: 12 }}>Delete</button>}
+                    </span>
                   </div>
                 ))}
                 {repLoanId === l.id && (
@@ -1200,11 +1545,12 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
                     <input placeholder="M-Pesa code e.g. QK12345678" maxLength={10} value={repCode} onChange={(e) => setRepCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))} style={styles.input} />
                     <button onClick={() => addRepayment(l)} disabled={busy} style={styles.button}>{isTreasurer ? 'Save repayment' : 'Submit repayment'}</button>
                     <button onClick={() => setRepLoanId(null)} style={styles.grey}>Cancel</button>
+                    {errAt('repay-' + l.id)}
                   </div>
                 )}
                 <div style={{ padding: '10px 14px', display: 'flex', gap: 8 }}>
                   {canRepay && repLoanId !== l.id && <button onClick={() => openRepay(l)} style={ok}>{isTreasurer ? '+ Record repayment' : '+ I repaid'}</button>}
-                  {isChair && <button onClick={() => deleteLoan(l)} disabled={busy} style={del}>Delete loan</button>}
+                  {isChair && isBroken && <button onClick={() => deleteLoan(l)} disabled={busy} style={del}>Delete loan</button>}
                 </div>
               </div>
             )
@@ -1218,12 +1564,13 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
           {canManageMembers ? (
             <>
               <h3>Add member</h3>
-              <p style={{ color: '#666', marginTop: 0 }}>Give a temporary PIN. The member must choose their own PIN the first time they log in.</p>
+              <p style={{ color: '#666', marginTop: 0 }}>Give a temporary 6-number PIN. The member must choose their own PIN the first time they log in.</p>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                 <input placeholder="Name" value={nName} onChange={(e) => setNName(e.target.value)} style={styles.input} />
                 <input placeholder="Phone e.g. 0712345678" inputMode="tel" value={nPhone} onChange={(e) => setNPhone(e.target.value)} style={styles.input} />
-                <input placeholder="Temporary PIN (4 numbers)" type="password" inputMode="numeric" maxLength={4} autoComplete="off" value={nPin} onChange={(e) => setNPin(e.target.value.replace(/\D/g, ''))} style={styles.input} />
+                <input placeholder="Temporary PIN (6 numbers)" type="password" inputMode="numeric" maxLength={6} autoComplete="off" value={nPin} onChange={(e) => setNPin(e.target.value.replace(/\D/g, '').slice(0, 6))} style={styles.input} />
                 <button onClick={addMember} disabled={busy} style={styles.button}>Add member</button>
+                {errAt('member-add')}
               </div>
             </>
           ) : (
@@ -1231,15 +1578,17 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
           )}
 
           <h3 style={{ marginTop: 24 }}>Members ({members.length})</h3>
+          {errAt('members-list')}
           <div style={styles.box}>
             {members.map((m) =>
               editId === m.id ? (
                 <div key={m.id} style={{ padding: 12, borderBottom: '1px solid #eee', background: '#f3f7ff' }}>
                   <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                     <input value={eName} onChange={(e) => setEName(e.target.value)} placeholder="Name" style={styles.input} />
-                    <input value={ePhone} onChange={(e) => setEPhone(e.target.value)} placeholder="Phone" style={styles.input} />
+                    <input value={ePhone} disabled placeholder="Phone" style={{ ...styles.input, background: '#f0f0f0' }} />
                   </div>
-                  <p style={{ fontSize: 12, color: '#888', margin: '6px 0' }}>Changing the phone number resets their PIN to {DEFAULT_PIN}.</p>
+                  {errAt('member-edit-' + m.id)}
+                  <p style={{ fontSize: 12, color: '#888', margin: '6px 0' }}>Phone numbers cannot be changed here. If a number is wrong, delete the member and add them again.</p>
                   <div style={{ display: 'flex', gap: 8 }}>
                     <button onClick={() => saveEdit(m)} disabled={busy} style={styles.button}>Save</button>
                     <button onClick={() => setEditId(null)} style={styles.grey}>Cancel</button>
@@ -1255,7 +1604,7 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
                   <span style={{ flex: 2 }}>
                     {isChair && m.id !== me.id ? (
                       <select value={roleOf(m)} onChange={(e) => changeRole(m, e.target.value)} style={{ ...styles.input, minWidth: 0, width: '100%' }}>
-                        {ROLES.map((r) => <option key={r.value} value={r.value}>{r.label}</option>)}
+                        {ROLES.filter((r) => r.value !== 'organizer' || roleOf(m) === 'organizer').map((r) => <option key={r.value} value={r.value}>{r.label}</option>)}
                       </select>
                     ) : pill(roleOf(m) === 'member' ? '#f0f0f0' : '#fff3d6', roleOf(m) === 'member' ? '#555' : '#8a5a00', roleLabel(roleOf(m)))}
                   </span>
@@ -1279,37 +1628,80 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
 //  APP: login / forgot PIN / new chama / forced PIN change / the chama
 // =====================================================================
 function App() {
-  const [view, setView] = useState('loading') // loading | login | forgot | newchama | changepin | app
+  const [view, setView] = useState('loading') // loading | login | forgot | create | join | organizer | changepin | app
   const [session, setSession] = useState(null) // the logged-in member row
   const [pending, setPending] = useState(null) // member who must choose a new PIN
 
-  // keep the user logged in across refresh (until the tab is closed)
+  // restore the login from Supabase Auth (survives a page refresh)
   useEffect(() => {
+    // a person can be in several chamas; reopen the one this tab used, or the only one they have
+    async function loadMember(authUserId) {
+      if (!authUserId) return null
+      const { data } = await supabase.from('members').select('*').eq('auth_user_id', authUserId)
+      const rows = (data || []).filter((m) => !m.status || m.status === 'active')
+      return rows.find((m) => m.id === sess.get()) || (rows.length === 1 ? rows[0] : null)
+    }
+
     async function restore() {
-      const id = sess.get()
-      if (!id) return setView('login')
-      const { data } = await supabase.from('members').select('*').eq('id', id).maybeSingle()
-      if (data && (!data.status || data.status === 'active') && !data.must_change_pin) {
-        setSession(data); setView('app')
+      const { data: { session: authSession } } = await supabase.auth.getSession()
+      const first = INVITE.join ? 'join' : 'login'
+      if (!authSession?.user) return setView(first)
+
+      const member = await loadMember(authSession.user.id)
+      if (member) {
+        if (member.must_change_pin) { setPending(member); setView('changepin') }
+        else { sess.set(member.id); setSession(member); setView('app') }
       } else {
-        sess.clear(); setView('login')
+        await supabase.auth.signOut()
+        setView(first)
       }
     }
-    restore().catch(() => setView('login'))
+    restore().catch(() => setView(INVITE.join ? 'join' : 'login'))
+
+    // do the lookup after the auth event finishes: awaiting Supabase inside this callback can deadlock the login
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, authSession) => {
+      if (!authSession?.user) return
+      setTimeout(async () => {
+        const member = await loadMember(authSession.user.id)
+        if (member && !member.must_change_pin) { sess.set(member.id); setSession(member); setPending(null); setView('app') }
+      }, 0)
+    })
+    return () => subscription.unsubscribe()
   }, [])
 
   const start = (member) => { sess.set(member.id); setSession(member); setPending(null); setView('app') }
   const loggedIn = (member) => {
     if (member.must_change_pin) { setPending(member); setView('changepin') } else start(member)
   }
-  const logout = () => { sess.clear(); setSession(null); setView('login') }
+  const logout = () => { supabase.auth.signOut(); sess.clear(); setSession(null); setView('login') }
 
   if (view === 'loading') return <div style={styles.page}><p>Loading...</p></div>
   if (view === 'forgot') return <ForgotScreen onBack={() => setView('login')} />
-  if (view === 'newchama') return <NewChamaScreen onBack={() => setView('login')} onCreated={start} />
+  if (view === 'create') return <NewChamaScreen mode="chair" onBack={() => setView('login')} onCreated={start} />
+  if (view === 'organizer') return <NewChamaScreen mode="organizer" onBack={() => setView('login')} onCreated={start} />
+  if (view === 'join') return <JoinScreen onBack={() => setView('login')} onJoined={start} goOrganizer={() => setView('organizer')} />
   if (view === 'changepin' && pending) return <ChangePinScreen member={pending} onDone={start} />
   if (view === 'app' && session) return <ChamaApp meId={session.id} meFallback={session} chamaId={session.chama_id} onLogout={logout} />
-  return <LoginScreen onLoggedIn={loggedIn} goForgot={() => setView('forgot')} goNew={() => setView('newchama')} />
+  return <LoginScreen onLoggedIn={loggedIn} goForgot={() => setView('forgot')} goCreate={() => setView('create')} goJoin={() => setView('join')} goOrganizer={() => setView('organizer')} />
 }
 
-export default App
+class ErrorBoundary extends Component {
+  state = { error: null }
+  static getDerivedStateFromError(error) { return { error } }
+  render() {
+    if (this.state.error) {
+      return (
+        <div style={styles.page}>
+          <h2>Something went wrong</h2>
+          <p style={{ color: 'red' }}>{String(this.state.error.message || this.state.error)}</p>
+          <button style={styles.button} onClick={() => window.location.reload()}>Reload</button>
+        </div>
+      )
+    }
+    return this.props.children
+  }
+}
+
+export default function Root() {
+  return <ErrorBoundary><App /></ErrorBoundary>
+}
