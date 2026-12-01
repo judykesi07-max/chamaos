@@ -18,6 +18,9 @@ import { supabase } from './supabaseClient'
 
 const DEFAULT_PIN = '111111'
 
+// CHANGE THIS to the WhatsApp / phone number members can contact for help or to correct their data
+const SUPPORT_CONTACT = '07XXXXXXXX'
+
 const styles = {
   page: { padding: 20, fontFamily: 'sans-serif', maxWidth: 680, margin: '0 auto' },
   input: { padding: 10, border: '1px solid #ccc', borderRadius: 6, flex: 1, minWidth: 140 },
@@ -78,6 +81,20 @@ const toInputValue = (iso) => {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
+// meetings can be in person, online, or both
+const meetingType = (c) => c?.meeting_type || 'in_person'
+const MEETING_TYPES = [
+  { value: 'in_person', label: 'Physical' },
+  { value: 'online', label: 'Virtual' },
+  { value: 'both', label: 'Hybrid' },
+]
+const meetingTypeLabel = (t) => MEETING_TYPES.find((x) => x.value === t)?.label || 'Physical'
+// only https links are accepted (returns a URL object, or null)
+const safeLink = (u) => { try { const x = new URL(String(u || '').trim()); return x.protocol === 'https:' ? x : null } catch { return null } }
+const hostIs = (u, ...domains) => domains.some((d) => u.hostname === d || u.hostname.endsWith('.' + d))
+const isZoom = (u) => !!u && hostIs(u, 'zoom.us', 'zoomgov.com')
+const safeZoom = (u) => { const x = safeLink(u); return isZoom(x) ? x : null }
+const safeWhatsApp = (u) => { const x = safeLink(u); return x && hostIs(x, 'whatsapp.com', 'wa.me') ? x : null }
 // Kenyan phone -> 0712345678 (or null if invalid)
 const cleanPhone = (p) => {
   const s = String(p).replace(/[\s-]/g, '')
@@ -163,6 +180,18 @@ function Shell({ title, children }) {
 }
 const full = { ...styles.input, width: '100%', boxSizing: 'border-box', marginBottom: 10, flex: 'none' }
 
+// short privacy notice shown where people sign up
+function PrivacyNote() {
+  return (
+    <p style={{ fontSize: 12, color: '#666', margin: '0 0 12px', lineHeight: 1.45 }}>
+      ChamaHarvest keeps your name, your phone number and your chama's contribution and loan records so your chama can track its money.
+      It does not hold or move your money. Members of your chama can see each other's names and whether each person has paid this month;
+      only you and your chama's officials can see your payment details. We do not sell your data or share it outside your chama.
+      By continuing you agree to this. To correct or delete your data, contact {SUPPORT_CONTACT}.
+    </p>
+  )
+}
+
 // one place decides the fake email Supabase Auth uses for a phone number (must match DOMAIN in the Edge Function)
 const AUTH_DOMAIN = 'chama.local'
 const authEmail = (phone) => `${phone}@${AUTH_DOMAIN}`
@@ -179,14 +208,39 @@ async function signInWith(ph, pin) {
   if (error) throw new Error('Account created, but login failed: ' + error.message)
 }
 
+function SplashScreen() {
+  return (
+    <div style={{
+      height: '100vh', display: 'flex', flexDirection: 'column',
+      alignItems: 'center', justifyContent: 'center',
+      background: 'linear-gradient(180deg, #11998e 0%, #0a6b63 100%)',
+      color: 'white', textAlign: 'center', animation: 'splashFade 2.5s ease'
+    }}>
+      <div style={{ fontSize: 80, animation: 'splashPop 0.8s ease' }}>💰</div>
+      <div style={{ fontSize: 36, fontWeight: 800, letterSpacing: 1, marginTop: 10 }}>ChamaHarvest</div>
+      <div style={{ fontSize: 14, opacity: 0.9, marginTop: 6 }}>Grow together. Save together.</div>
+      <style>{`
+        @keyframes splashPop { 0% { transform: scale(0.5); opacity: 0 } 100% { transform: scale(1); opacity: 1 } }
+        @keyframes splashFade { 0% { opacity: 0 } 20% { opacity: 1 } 80% { opacity: 1 } 100% { opacity: 1 } }
+      `}</style>
+    </div>
+  )
+}
+
 function LoginScreen({ onLoggedIn, goForgot, goCreate, goJoin, goOrganizer }) {
-  const [phone, setPhone] = useState('')
+  // If they ticked Remember Me last time, phone is already filled
+  const [phone, setPhone] = useState(() => {
+    try { return localStorage.getItem('chama_phone') || '' } catch { return '' }
+  })
   const [pin, setPin] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const [choices, setChoices] = useState(null) // when the same phone is in 2+ chamas
+  const [choices, setChoices] = useState(null)
+  const [remember, setRemember] = useState(() => {
+    try { return localStorage.getItem('chama_remember') === '1' } catch { return true }
+  })
 
-  async function submit(e) {
+   async function submit(e) {
     e.preventDefault()
     setError('')
     const ph = cleanPhone(phone)
@@ -200,6 +254,19 @@ function LoginScreen({ onLoggedIn, goForgot, goCreate, goJoin, goOrganizer }) {
       if (error) { await supabase.auth.signOut(); return setError('Could not load your account: ' + error.message) }
       const matches = (data || []).filter((m) => !m.status || m.status === 'active')
       if (matches.length === 0) { await supabase.auth.signOut(); return setError('No active membership found for this number.') }
+
+      // Remember me - save choice
+            // Remember me - save phone so next time it's autofilled
+      try {
+        if (remember) {
+          localStorage.setItem('chama_remember', '1')
+          localStorage.setItem('chama_phone', ph) // ph = cleaned phone e.g. 0712345678
+        } else {
+          localStorage.removeItem('chama_remember')
+          localStorage.removeItem('chama_phone')
+        }
+      } catch {}
+
       if (matches.length === 1) return onLoggedIn(matches[0])
       const { data: cs } = await supabase.from('chamas').select('id,name').in('id', matches.map((m) => m.chama_id))
       setChoices(matches.map((m) => ({ member: m, name: cs?.find((c) => c.id === m.chama_id)?.name || 'Chama', role: roleLabel(roleOf(m)) })))
@@ -225,7 +292,11 @@ function LoginScreen({ onLoggedIn, goForgot, goCreate, goJoin, goOrganizer }) {
       <form onSubmit={submit}>
         <input placeholder="Phone e.g. 0712345678" inputMode="tel" value={phone} onChange={(e) => setPhone(e.target.value)} style={full} />
         <input placeholder="PIN (6 numbers)" type="password" inputMode="numeric" maxLength={6} autoComplete="off"
-          value={pin} onChange={(e) => setPin(e.target.value.replace(/\D/g, '').slice(0, 6))} style={full} />
+         value={pin} onChange={(e) => setPin(e.target.value.replace(/\D/g, '').slice(0, 6))} style={full} />
+                <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 14, marginBottom: 10, cursor: 'pointer' }}>
+          <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
+          Remember me on this phone
+        </label> 
         <button type="submit" disabled={busy} style={{ ...styles.button, width: '100%' }}>{busy ? 'Logging in...' : 'Log in'}</button>
       </form>
       {error && <p style={{ color: 'red' }}>{error}</p>}
@@ -293,10 +364,21 @@ function ForgotScreen({ onBack }) {
 }
 
 function ChangePinScreen({ member, onDone }) {
+  const [choice, setChoice] = useState(null) // null = ask, 'change' = show form
   const [pin1, setPin1] = useState('')
   const [pin2, setPin2] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+
+  // Keep the PIN Chair gave them - just turn off must_change_pin
+  async function keepPin() {
+    setBusy(true)
+    try {
+      const { data, error } = await supabase.from('members').update({ must_change_pin: false }).eq('id', member.id).select()
+      if (error) throw error
+      onDone(data[0])
+    } catch (err) { setError(err.message); setBusy(false) }
+  }
 
   async function submit(e) {
     e.preventDefault()
@@ -313,15 +395,27 @@ function ChangePinScreen({ member, onDone }) {
       const mine = (data || []).find((r) => r.id === member.id)
       if (!mine) throw new Error('Could not save your PIN. Please try again.')
       onDone(mine)
-    } catch (err) {
-      setError(err.message)
-      setBusy(false)
-    }
+    } catch (err) { setError(err.message); setBusy(false) }
   }
 
+  // FIRST SCREEN - Ask Keep or Change
+  if (choice === null) {
+    return (
+      <Shell title="Keep your PIN?">
+        <p style={{ color: '#666', marginTop: 0 }}>Hi {member.full_name}. The Chair / Secretary gave you a PIN to log in with.</p>
+        <p>Do you want to <b>keep that PIN</b> or <b>choose your own</b>?</p>
+        <button onClick={keepPin} disabled={busy} style={{ ...styles.button, width: '100%', marginBottom: 8 }}>{busy ? 'Saving...' : 'Keep the PIN I was given'}</button>
+        <button onClick={() => setChoice('change')} style={{ ...styles.button, width: '100%', background: '#2d6cdf' }}>Choose my own PIN</button>
+        <p style={{ fontSize: 12, color: '#888' }}>If you keep it, anyone who knows it can log in as you. Safer to choose your own that only you know.</p>
+        {error && <p style={{ color: 'red' }}>{error}</p>}
+      </Shell>
+    )
+  }
+
+  // SECOND SCREEN - Only if they tapped Choose my own
   return (
     <Shell title="Choose a new PIN">
-      <p style={{ color: '#666', marginTop: 0 }}>Hi {member.full_name}. For your safety, choose your own 6-number PIN. Only you should know it.</p>
+      <p style={{ color: '#666', marginTop: 0 }}>Hi {member.full_name}. Choose your own 6-number PIN. Only you should know it.</p>
       <form onSubmit={submit}>
         <input placeholder="New 6-digit PIN" type="password" inputMode="numeric" maxLength={6} autoComplete="off" value={pin1} onChange={(e) => setPin1(e.target.value.replace(/\D/g, '').slice(0, 6))} style={full} />
         <input placeholder="Type it again" type="password" inputMode="numeric" maxLength={6} autoComplete="off" value={pin2} onChange={(e) => setPin2(e.target.value.replace(/\D/g, '').slice(0, 6))} style={full} />
@@ -591,6 +685,7 @@ function NewChamaScreen({ mode, onBack, onCreated }) {
         <input placeholder="Your name" value={name} onChange={(e) => setName(e.target.value)} style={full} />
         <input placeholder="Your phone e.g. 0712345678" inputMode="tel" value={phone} onChange={(e) => setPhone(e.target.value)} style={full} />
         <input placeholder="Your PIN (6 numbers)" type="password" inputMode="numeric" maxLength={6} autoComplete="off" value={pin} onChange={(e) => setPin(e.target.value.replace(/\D/g, '').slice(0, 6))} style={full} />
+        <PrivacyNote />
         <button type="submit" disabled={busy} style={{ ...styles.button, width: '100%' }}>{busy ? 'Creating...' : organizer ? 'Start My Chama Anyway' : 'Create chama'}</button>
       </form>
       {error && <p style={{ color: 'red' }}>{error}</p>}
@@ -641,6 +736,7 @@ function JoinScreen({ onBack, onJoined, goOrganizer }) {
         <input placeholder="Your name" value={name} onChange={(e) => setName(e.target.value)} style={full} />
         <input placeholder="Your phone e.g. 0712345678" inputMode="tel" value={phone} onChange={(e) => setPhone(e.target.value)} style={full} />
         <input placeholder="Choose a PIN (6 numbers)" type="password" inputMode="numeric" maxLength={6} autoComplete="off" value={pin} onChange={(e) => setPin(e.target.value.replace(/\D/g, '').slice(0, 6))} style={full} />
+        <PrivacyNote />
         <button type="submit" disabled={busy} style={{ ...styles.button, width: '100%' }}>{busy ? 'Joining...' : 'Join chama'}</button>
       </form>
       {error && <p style={{ color: 'red' }}>{error}</p>}
@@ -676,6 +772,9 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
   const [amountInput, setAmountInput] = useState('')
   const [mWhen, setMWhen] = useState('')
   const [mPlace, setMPlace] = useState('')
+  const [mType, setMType] = useState('in_person')
+  const [mLink, setMLink] = useState('')
+  const [mWhatsapp, setMWhatsapp] = useState('')
   const [checkMonth, setCheckMonth] = useState(thisMonth())
   const [gName, setGName] = useState('')
   const [gType, setGType] = useState('Pochi')
@@ -735,6 +834,9 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
       setAmountInput(String(chama.monthly_amount || ''))
       setMWhen(chama.next_meeting_at ? toInputValue(chama.next_meeting_at) : '')
       setMPlace(chama.next_meeting_place || '')
+      setMType(chama.meeting_type || 'in_person')
+      setMLink(chama.meeting_link || '')
+      setMWhatsapp(chama.meeting_whatsapp || '')
       setGName(chama.name || '')
       setGType(chama.payment_type || 'Pochi')
       setGNumber(chama.payment_number || '')
@@ -808,6 +910,8 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
   const mine = (memberId) => isOfficial || memberId === me.id
   const monthlyAmount = chama.monthly_amount || 0
   const isBroken = chama.status === 'broken' || chama.is_broken === true
+const zoomUrl = meetingType(chama) !== 'in_person' ? safeLink(chama.meeting_link) : null
+const waUrl = meetingType(chama) !== 'in_person' ? safeWhatsApp(chama.meeting_whatsapp) : null
 
   // loan approval rule: nobody approves their own loan. Chairperson approves; if the borrower IS the Chairperson, the Treasurer does.
   const approverRoleFor = (loan) => (roleOf(members.find((m) => m.id === loan.member_id)) === 'chairperson' ? 'treasurer' : 'chairperson')
@@ -827,12 +931,22 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
     if (error) throw error
   })
   const saveMeeting = () => act('meeting', async () => {
-    if (!canMeeting) fail('Only the Secretary can change the meeting.')
-    if (!mWhen) fail('Pick the meeting date and time.')
-    if (!mPlace.trim()) fail('Enter where the meeting will be.')
-    const { error } = await supabase.from('chamas').update({ next_meeting_at: new Date(mWhen).toISOString(), next_meeting_place: mPlace.trim() }).eq('id', chamaId)
-    if (error) throw error
-  })
+  if (!canMeeting) fail('Only the Secretary, Chairperson or Organizer can change the meeting.')
+  if (!mWhen) fail('Pick the meeting date and time.')
+  if (mType !== 'online' && !mPlace.trim()) fail('Enter the meeting location.')
+  if (mType !== 'in_person') {
+    if (!safeZoom(mLink)) fail('Paste the Zoom link. It must start with https:// and be a zoom.us link.')
+    if (mWhatsapp.trim() && !safeWhatsApp(mWhatsapp)) fail('The WhatsApp link must start with https:// and be a chat.whatsapp.com or wa.me link.')
+  }
+  const { error } = await supabase.from('chamas').update({
+    next_meeting_at: new Date(mWhen).toISOString(),
+    meeting_type: mType,
+    next_meeting_place: mType === 'online' ? null : mPlace.trim(),
+    meeting_link: mType === 'in_person' ? null : mLink.trim(),
+    meeting_whatsapp: mType === 'in_person' || !mWhatsapp.trim() ? null : mWhatsapp.trim(),
+  }).eq('id', chamaId)
+  if (error) throw error
+})
   const createJoinCode = () => act('joincode', async () => {
     if (!canAdmin) fail('Only the Chairperson or Organizer can create the Join Code.')
     for (let i = 0; i < 6; i++) {
@@ -1032,9 +1146,13 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
     if (!ph) fail('Enter a valid phone number, e.g. 0712345678.')
     if (!/^\d{6}$/.test(nPin)) fail('Give a temporary PIN of 6 numbers. The member will choose their own at first login.')
     if (members.some((m) => m.phone === ph)) fail('A member with this phone number already exists.')
-    const res = await callAdmin('add_member', { chamaId, name: nName.trim(), phone: ph, pin: nPin })
+       const res = await callAdmin('add_member', { chamaId, name: nName.trim(), phone: ph, pin: nPin })
     if (res.member?.id) notify('member_joined', res.member.id)
-    if (res.existing) alert('This person already has an account, so they log in with their existing PIN.')
+    if (res.existing) {
+      alert('This person already has an account, so they log in with their existing PIN.')
+    } else {
+      alert(`Added ${nName.trim()}.\nTheir PIN is ${nPin}.\nTell them: Login with your phone + ${nPin}. You will be asked if you want to keep it or choose your own.`)
+    }
     setNName(''); setNPhone(''); setNPin('')
   })
   const startEdit = (m) => { setEditId(m.id); setEName(m.full_name); setEPhone(m.phone); setErr('') }
@@ -1171,20 +1289,60 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
           {canManageMembers && (chama.join_code
             ? <InvitePanel chama={chama} canChairInvite={isOrganizer && chama.chair_confirmed === false} />
             : canAdmin && <div style={styles.card}><b>No Join Code yet.</b> <button onClick={createJoinCode} disabled={busy} style={styles.button}>Create Join Code</button>{errAt('joincode')}</div>)}
-          {/* meeting */}
-          <div style={{ ...styles.card, background: '#f3f0ff', border: '1px solid #ddd6fb' }}>
-            <div style={{ fontWeight: 700 }}>
-              📅 Next meeting: {chama.next_meeting_at ? `${fmtWhen(chama.next_meeting_at)} — ${chama.next_meeting_place || ''}` : 'not set yet'}
-            </div>
-            {canMeeting && (
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
-                <input type="datetime-local" value={mWhen} onChange={(e) => setMWhen(e.target.value)} style={styles.input} />
-                <input placeholder="Place e.g. Mary's house, Rongai" value={mPlace} onChange={(e) => setMPlace(e.target.value)} style={styles.input} />
-                <button onClick={saveMeeting} disabled={busy} style={styles.button}>Save meeting</button>
-                {errAt('meeting')}
-              </div>
-            )}
-          </div>
+      {/* meeting */}
+<div style={{ ...styles.card, background: '#f3f0ff', border: '1px solid #ddd6fb' }}>
+  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+    <div style={{ fontWeight: 700 }}>📅 Next meeting: {chama.next_meeting_at ? fmtWhen(chama.next_meeting_at) : 'not set yet'}</div>
+    {chama.next_meeting_at && pill('#e7e0ff', '#4b2fb5', meetingTypeLabel(meetingType(chama)))}
+  </div>
+  {chama.next_meeting_at && meetingType(chama) !== 'online' && chama.next_meeting_place && (
+    <div style={{ marginTop: 6 }}>📍 {chama.next_meeting_place}</div>
+  )}
+  {chama.next_meeting_at && (zoomUrl || waUrl) && (
+    <div style={{ marginTop: 10 }}>
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        {zoomUrl && (
+          <a href={zoomUrl.href} target="_blank" rel="noopener noreferrer"
+            style={{ ...styles.button, display: 'inline-block', textDecoration: 'none', background: '#2d6cdf' }}>
+            🎥 {isZoom(zoomUrl) ? 'Join on Zoom' : 'Join online'}
+          </a>
+        )}
+        {waUrl && (
+          <a href={waUrl.href} target="_blank" rel="noopener noreferrer"
+            style={{ ...styles.button, display: 'inline-block', textDecoration: 'none', background: '#25a244' }}>
+            💬 Join on WhatsApp
+          </a>
+        )}
+      </div>
+      {meetingType(chama) === 'both' && (
+        <div style={{ fontSize: 12, color: '#666', marginTop: 6 }}>Hybrid meeting: come in person, or join online from anywhere.</div>
+      )}
+    </div>
+  )}
+
+  {canMeeting && (
+    <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid #ddd6fb' }}>
+      <div style={{ fontWeight: 600, marginBottom: 8 }}>Set the meeting</div>
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <input type="datetime-local" value={mWhen} onChange={(e) => setMWhen(e.target.value)} style={styles.input} />
+        <select value={mType} onChange={(e) => setMType(e.target.value)} style={styles.input}>
+          {MEETING_TYPES.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}
+        </select>
+        {mType !== 'online' && (
+          <input placeholder="Location e.g. Mary's house, Rongai" value={mPlace} onChange={(e) => setMPlace(e.target.value)} style={styles.input} />
+        )}
+        {mType !== 'in_person' && (
+          <input placeholder="Zoom link (https://zoom.us/j/...)" inputMode="url" value={mLink} onChange={(e) => setMLink(e.target.value)} style={styles.input} />
+        )}
+        {mType !== 'in_person' && (
+          <input placeholder="WhatsApp group link (https://chat.whatsapp.com/...)" inputMode="url" value={mWhatsapp} onChange={(e) => setMWhatsapp(e.target.value)} style={styles.input} />
+        )}
+        <button onClick={saveMeeting} disabled={busy} style={styles.button}>Save meeting</button>
+        {errAt('meeting')}
+      </div>
+    </div>
+  )}
+</div>
 
           {/* edit group (Chairperson / Organizer) */}
           {canAdmin && (
@@ -1624,84 +1782,95 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
   )
 }
 
-// =====================================================================
-//  APP: login / forgot PIN / new chama / forced PIN change / the chama
-// =====================================================================
-function App() {
-  const [view, setView] = useState('loading') // loading | login | forgot | create | join | organizer | changepin | app
-  const [session, setSession] = useState(null) // the logged-in member row
-  const [pending, setPending] = useState(null) // member who must choose a new PIN
-
-  // restore the login from Supabase Auth (survives a page refresh)
-  useEffect(() => {
-    // a person can be in several chamas; reopen the one this tab used, or the only one they have
-    async function loadMember(authUserId) {
-      if (!authUserId) return null
-      const { data } = await supabase.from('members').select('*').eq('auth_user_id', authUserId)
-      const rows = (data || []).filter((m) => !m.status || m.status === 'active')
-      return rows.find((m) => m.id === sess.get()) || (rows.length === 1 ? rows[0] : null)
-    }
-
-    async function restore() {
-      const { data: { session: authSession } } = await supabase.auth.getSession()
-      const first = INVITE.join ? 'join' : 'login'
-      if (!authSession?.user) return setView(first)
-
-      const member = await loadMember(authSession.user.id)
-      if (member) {
-        if (member.must_change_pin) { setPending(member); setView('changepin') }
-        else { sess.set(member.id); setSession(member); setView('app') }
-      } else {
-        await supabase.auth.signOut()
-        setView(first)
-      }
-    }
-    restore().catch(() => setView(INVITE.join ? 'join' : 'login'))
-
-    // do the lookup after the auth event finishes: awaiting Supabase inside this callback can deadlock the login
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, authSession) => {
-      if (!authSession?.user) return
-      setTimeout(async () => {
-        const member = await loadMember(authSession.user.id)
-        if (member && !member.must_change_pin) { sess.set(member.id); setSession(member); setPending(null); setView('app') }
-      }, 0)
-    })
-    return () => subscription.unsubscribe()
-  }, [])
-
-  const start = (member) => { sess.set(member.id); setSession(member); setPending(null); setView('app') }
-  const loggedIn = (member) => {
-    if (member.must_change_pin) { setPending(member); setView('changepin') } else start(member)
-  }
-  const logout = () => { supabase.auth.signOut(); sess.clear(); setSession(null); setView('login') }
-
-  if (view === 'loading') return <div style={styles.page}><p>Loading...</p></div>
-  if (view === 'forgot') return <ForgotScreen onBack={() => setView('login')} />
-  if (view === 'create') return <NewChamaScreen mode="chair" onBack={() => setView('login')} onCreated={start} />
-  if (view === 'organizer') return <NewChamaScreen mode="organizer" onBack={() => setView('login')} onCreated={start} />
-  if (view === 'join') return <JoinScreen onBack={() => setView('login')} onJoined={start} goOrganizer={() => setView('organizer')} />
-  if (view === 'changepin' && pending) return <ChangePinScreen member={pending} onDone={start} />
-  if (view === 'app' && session) return <ChamaApp meId={session.id} meFallback={session} chamaId={session.chama_id} onLogout={logout} />
-  return <LoginScreen onLoggedIn={loggedIn} goForgot={() => setView('forgot')} goCreate={() => setView('create')} goJoin={() => setView('join')} goOrganizer={() => setView('organizer')} />
-}
-
 class ErrorBoundary extends Component {
-  state = { error: null }
+  constructor(props) { super(props); this.state = { error: null } }
   static getDerivedStateFromError(error) { return { error } }
   render() {
     if (this.state.error) {
-      return (
-        <div style={styles.page}>
-          <h2>Something went wrong</h2>
-          <p style={{ color: 'red' }}>{String(this.state.error.message || this.state.error)}</p>
-          <button style={styles.button} onClick={() => window.location.reload()}>Reload</button>
-        </div>
-      )
+      return <div style={{ padding: 20, fontFamily: 'sans-serif' }}><h2>Something went wrong</h2><p>{String(this.state.error?.message || this.state.error)}</p><button onClick={() => window.location.reload()} style={{ padding: 10 }}>Reload</button></div>
     }
     return this.props.children
   }
 }
 
-export default function Root() {
-  return <ErrorBoundary><App /></ErrorBoundary>
+function AppInner() {
+  const [showSplash, setShowSplash] = useState(true)
+  const [member, setMember] = useState(null)
+  const [screen, setScreen] = useState('login') // login | create | join | organizer | forgot
+  const [needsPinChange, setNeedsPinChange] = useState(false)
+
+  // Show logo for 2.5 seconds, then go to Login - NEVER straight to dashboard
+  useEffect(() => {
+    const t = setTimeout(() => setShowSplash(false), 2500)
+    return () => clearTimeout(t)
+  }, [])
+
+  // When they log in, check if they must change / keep PIN
+  function handleLoggedIn(m) {
+    sess.set(m.id)
+    setMember(m)
+    if (m.must_change_pin) {
+      setNeedsPinChange(true)
+    } else {
+      setNeedsPinChange(false)
+      setScreen('login')
+    }
+  }
+
+  function handleLogout() {
+    sess.clear()
+    supabase.auth.signOut().catch(() => {})
+    setMember(null)
+    setNeedsPinChange(false)
+    setScreen('login')
+  }
+
+  if (showSplash) return <SplashScreen />
+
+  // 1. If they just logged in and must Keep / Change PIN, show that first
+  if (member && needsPinChange) {
+    return (
+      <ChangePinScreen
+        member={member}
+        onDone={(updated) => {
+          setMember(updated)
+          setNeedsPinChange(false)
+        }}
+      />
+    )
+  }
+
+  // 2. If logged in and PIN is fine, show chama
+  if (member) {
+    return <ChamaApp meId={member.id} meFallback={member} chamaId={member.chama_id} onLogout={handleLogout} />
+  }
+
+  // 3. Not logged in - show Login / Create / Join screens
+  if (screen === 'create') {
+    return <NewChamaScreen mode="chair" onBack={() => setScreen('login')} onCreated={handleLoggedIn} />
+  }
+  if (screen === 'organizer') {
+    return <NewChamaScreen mode="organizer" onBack={() => setScreen('login')} onCreated={handleLoggedIn} />
+  }
+  if (screen === 'join') {
+    return <JoinScreen onBack={() => setScreen('login')} onJoined={handleLoggedIn} goOrganizer={() => setScreen('organizer')} />
+  }
+  if (screen === 'forgot') {
+    return <ForgotScreen onBack={() => setScreen('login')} />
+  }
+
+  // Default = Login
+  return (
+    <LoginScreen
+      onLoggedIn={handleLoggedIn}
+      goForgot={() => setScreen('forgot')}
+      goCreate={() => setScreen('create')}
+      goJoin={() => setScreen('join')}
+      goOrganizer={() => setScreen('organizer')}
+    />
+  )
+}
+
+export default function App() {
+  return <ErrorBoundary><AppInner /></ErrorBoundary>
 }
