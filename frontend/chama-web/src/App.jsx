@@ -19,7 +19,7 @@ import { supabase } from './supabaseClient'
 const DEFAULT_PIN = '111111'
 
 // CHANGE THIS to the WhatsApp / phone number members can contact for help or to correct their data
-const SUPPORT_CONTACT = '07XXXXXXXX'
+const SUPPORT_CONTACT = '0781301839'
 
 const styles = {
   page: { padding: 20, fontFamily: 'sans-serif', maxWidth: 680, margin: '0 auto' },
