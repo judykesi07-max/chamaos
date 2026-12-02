@@ -1,7 +1,7 @@
 {
-  "name": "ChamaSmart",
-  "short_name": "ChamaSmart",
-  "description": "Umoja Chama - Save, Lend, Grow Together. For Youth & Adults in Kenya.",
+  "name": "ChamaHarvest",
+  "short_name": "ChamaHarvest",
+  "description": "ChamaHarvest - Save, Lend, Grow Together. For Youth & Adults in Kenya.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#11998e",

@@ -799,9 +799,12 @@ function ChamaApp({ meId, meFallback, chamaId, onLogout }) {
   const [repCode, setRepCode] = useState('')
 
   const [nName, setNName] = useState('')
-  const [nPhone, setNPhone] = useState('')
-  const [nPin, setNPin] = useState('')
-  const [editId, setEditId] = useState(null)
+const [nPhone, setNPhone] = useState('')
+const [newMemberPin, setNewMemberPin] = useState(null) // PIN the app just created
+const [newMemberName, setNewMemberName] = useState('')
+const [newMemberPhone, setNewMemberPhone] = useState('')
+  const [showHelp, setShowHelp] = useState(false) 
+const [editId, setEditId] = useState(null)
   const [eName, setEName] = useState('')
   const [ePhone, setEPhone] = useState('')
 
@@ -1139,22 +1142,39 @@ const waUrl = meetingType(chama) !== 'in_person' ? safeWhatsApp(chama.meeting_wh
   })
 
   // ---------- members ----------
-  const addMember = () => act('member-add', async () => {
-    if (!canManageMembers) fail('Only the Secretary or Chairperson can add members.')
-    const ph = cleanPhone(nPhone)
-    if (!nName.trim()) fail('Enter the name.')
-    if (!ph) fail('Enter a valid phone number, e.g. 0712345678.')
-    if (!/^\d{6}$/.test(nPin)) fail('Give a temporary PIN of 6 numbers. The member will choose their own at first login.')
-    if (members.some((m) => m.phone === ph)) fail('A member with this phone number already exists.')
-       const res = await callAdmin('add_member', { chamaId, name: nName.trim(), phone: ph, pin: nPin })
-    if (res.member?.id) notify('member_joined', res.member.id)
-    if (res.existing) {
-      alert('This person already has an account, so they log in with their existing PIN.')
-    } else {
-      alert(`Added ${nName.trim()}.\nTheir PIN is ${nPin}.\nTell them: Login with your phone + ${nPin}. You will be asked if you want to keep it or choose your own.`)
-    }
-    setNName(''); setNPhone(''); setNPin('')
-  })
+  const makeAutoPin = () => {
+  // Random 6 numbers, never 111111, never 000000
+  let pin = ''
+  do {
+    pin = String(Math.floor(100000 + Math.random() * 900000))
+  } while (pin === DEFAULT_PIN || pin === '000000')
+  return pin
+}
+
+const addMember = () => act('member-add', async () => {
+  if (!canManageMembers) fail('Only the Secretary or Chairperson can add members.')
+  const ph = cleanPhone(nPhone)
+  if (!nName.trim()) fail('Enter the name.')
+  if (!ph) fail('Enter a valid phone number, e.g. 0712345678.')
+  if (members.some((m) => m.phone === ph)) fail('A member with this phone number already exists.')
+
+  // APP creates the PIN - Chair does NOT choose it
+  const autoPin = makeAutoPin()
+  const res = await callAdmin('add_member', { chamaId, name: nName.trim(), phone: ph, pin: autoPin })
+  if (res.member?.id) notify('member_joined', res.member.id)
+
+  if (res.existing) {
+    alert('This person already has an account, so they log in with their existing PIN.')
+    setNName(''); setNPhone('')
+  } else {
+    // Save it to show on screen - do NOT clear it yet
+    setNewMemberName(nName.trim())
+    setNewMemberPhone(ph)
+    setNewMemberPin(autoPin)
+    setNName(''); setNPhone('')
+  }
+})
+
   const startEdit = (m) => { setEditId(m.id); setEName(m.full_name); setEPhone(m.phone); setErr('') }
   const saveEdit = (m) => act('member-edit-' + m.id, async () => {
     if (!canManageMembers) fail('Only the Secretary or Chairperson can edit members.')
@@ -1462,6 +1482,7 @@ const waUrl = meetingType(chama) !== 'in_person' ? safeWhatsApp(chama.meeting_wh
           <p style={{ fontSize: 13, color: '#8a5a00', background: '#fff3d6', padding: '8px 12px', borderRadius: 8, marginTop: 0 }}>
             This is for the monthly contribution only. To pay back a loan, go to the Loans tab.
           </p>
+          
           {!isTreasurer && <p style={{ color: '#666', marginTop: 0 }}>Enter the M-Pesa code from your message. The right official will check it and confirm.</p>}
           <form onSubmit={(e) => { e.preventDefault(); submitPayment() }}
             style={{ display: 'flex', gap: 8, flexWrap: 'wrap', padding: editPayId ? 12 : 0, border: editPayId ? '2px solid #2d6cdf' : 'none', borderRadius: 10 }}>
@@ -1719,6 +1740,11 @@ const waUrl = meetingType(chama) !== 'in_person' ? safeWhatsApp(chama.meeting_wh
       {/* ============================ MEMBERS TAB (officials) ============================ */}
       {tab === 'members' && isOfficial && (
         <>
+
+         <button onClick={() => setShowHelp(!showHelp)} style={{ ...styles.grey, marginBottom: 10 }}>
+      {showHelp ? 'Hide Help' : '❓ How do I add a member?'}
+    </button>
+    {showHelp && <OfficialsHelp onClose={() => setShowHelp(false)} />}
           {canManageMembers ? (
             <>
               <h3>Add member</h3>
@@ -1726,7 +1752,6 @@ const waUrl = meetingType(chama) !== 'in_person' ? safeWhatsApp(chama.meeting_wh
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                 <input placeholder="Name" value={nName} onChange={(e) => setNName(e.target.value)} style={styles.input} />
                 <input placeholder="Phone e.g. 0712345678" inputMode="tel" value={nPhone} onChange={(e) => setNPhone(e.target.value)} style={styles.input} />
-                <input placeholder="Temporary PIN (6 numbers)" type="password" inputMode="numeric" maxLength={6} autoComplete="off" value={nPin} onChange={(e) => setNPin(e.target.value.replace(/\D/g, '').slice(0, 6))} style={styles.input} />
                 <button onClick={addMember} disabled={busy} style={styles.button}>Add member</button>
                 {errAt('member-add')}
               </div>
@@ -1734,6 +1759,31 @@ const waUrl = meetingType(chama) !== 'in_person' ? safeWhatsApp(chama.meeting_wh
           ) : (
             <p style={{ color: '#666' }}>Only the Secretary can add or edit members. You can see everyone{isChair ? ' and change roles' : ''}.</p>
           )}
+
+{newMemberPin && (
+  <div style={{ ...styles.card, background: '#e6f7ee', border: '2px solid #1f9d57' }}>
+    <b>✅ {newMemberName} added!</b>
+    <p style={{ margin: '8px 0' }}>
+      Their PIN is: <b style={{ fontSize: 26, letterSpacing: 2 }}>{newMemberPin}</b>
+    </p>
+    <p style={{ fontSize: 13, color: '#555', margin: '0 0 10px' }}>
+      Share this PIN with {newMemberName} on WhatsApp. They will log in with phone {newMemberPhone} + this PIN, then choose their own.
+    </p>
+    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+      <a
+        href={`https://wa.me/254${newMemberPhone.slice(1)}?text=${encodeURIComponent(`Hi ${newMemberName}, you have been added to ${chama.name} on ChamaHarvest.\n\nTap here to log in: ${window.location.origin}/?login=1\nPhone: ${newMemberPhone}\nPIN: ${newMemberPin}\n\nPress LOG IN (not Join). You will be asked to keep it or choose your own PIN.`)}`}
+        target="_blank" rel="noreferrer"
+        style={{ ...styles.button, background: '#25a244', textDecoration: 'none', display: 'inline-block' }}
+      >
+        Share PIN on WhatsApp
+      </a>
+      <button onClick={() => { navigator.clipboard.writeText(newMemberPin); alert('PIN copied') }} style={styles.button}>
+        Copy PIN
+      </button>
+      <button onClick={() => setNewMemberPin(null)} style={styles.grey}>Done</button>
+    </div>
+  </div>
+)}
 
           <h3 style={{ marginTop: 24 }}>Members ({members.length})</h3>
           {errAt('members-list')}
@@ -1798,6 +1848,14 @@ function AppInner() {
   const [member, setMember] = useState(null)
   const [screen, setScreen] = useState('login') // login | create | join | organizer | forgot
   const [needsPinChange, setNeedsPinChange] = useState(false)
+
+  // If link has ?login=1, force Login screen
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search)
+    if (params.get('login') === '1') {
+      setScreen('login')
+    }
+  }, [])
 
   // Show logo for 2.5 seconds, then go to Login - NEVER straight to dashboard
   useEffect(() => {
@@ -1868,6 +1926,24 @@ function AppInner() {
       goJoin={() => setScreen('join')}
       goOrganizer={() => setScreen('organizer')}
     />
+  )
+}
+
+function OfficialsHelp({ onClose }) {
+  return (
+    <div style={{ ...styles.card, background: '#fff8e1', border: '1px solid #e0a800' }}>
+      <b>How to add a member? Pick ONE way</b>
+      <p><b>WAY 1 - YOU ADD THEM (Best for most people)</b><br/>
+      Members -&gt; Add Member -&gt; Name + Phone -&gt; App makes PIN -&gt; Tap Share PIN on WhatsApp.<br/>
+      Tell them: "Press LOG IN, not Join. Use phone + PIN."</p>
+      <p><b>WAY 2 - THEY JOIN THEMSELVES</b><br/>
+      Chama tab -&gt; Invite Panel -&gt; Send Join Code.<br/>
+      They press JOIN and choose their OWN PIN. You send NO PIN in this way.</p>
+      <p style={{ fontSize: 13, color: '#555', marginBottom: 10 }}>
+        Don't do both for the same person or they will get confused.
+      </p>
+      <button onClick={onClose} style={styles.grey}>Close</button>
+    </div>
   )
 }
 
