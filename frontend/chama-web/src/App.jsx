@@ -1340,6 +1340,20 @@ const addMember = () => act('member-add', async () => {
     </div>
   )}
 
+  {chama.next_meeting_at && (
+  <div style={{ marginTop: 10 }}>
+    <button
+      onClick={() => {
+        const text = `📢 ChamaHarvest Meeting\n📅 ${chama.next_meeting_at}\n📍 ${meetingTypeLabel(meetingType(chama))} - ${chama.next_meeting_place || ''}\n${zoomUrl ? `🔗 Join: ${zoomUrl.href}\n` : ''}Open ChamaHarvest to confirm attendance`;
+        window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank');
+      }}
+      style={{ ...styles.button, background: '#25D366' }}
+    >
+      📣 Notify Members on WhatsApp
+    </button>
+  </div>
+)}
+
   {canMeeting && (
     <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid #ddd6fb' }}>
       <div style={{ fontWeight: 600, marginBottom: 8 }}>Set the meeting</div>
